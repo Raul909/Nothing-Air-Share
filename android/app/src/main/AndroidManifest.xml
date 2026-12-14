@@ -13,6 +13,8 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Lets the user grant "Do Not Disturb access" so Mac Focus can follow through. -->
+    <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
 
     <application
         android:allowBackup="true"
@@ -21,10 +23,12 @@
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.NothingAirShare">
-        
+
+        <!-- Rotation doesn't recreate the screen: an open Accept dialog survives it. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:theme="@style/Theme.NothingAirShare">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -39,6 +43,23 @@
                 <action android:name="android.intent.action.SEND_MULTIPLE" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+
+        <!-- "Send clipboard" from the notification and "Send to Mac" in the text
+             selection menu: briefly the focused app, so it may read the clipboard. -->
+        <activity
+            android:name=".ClipboardSendActivity"
+            android:exported="true"
+            android:label="Send to Mac"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
 
@@ -59,8 +80,7 @@
 
         <!-- Commands arrive from the Mac via `adb shell am broadcast`. DUMP is held
              by the ADB shell user but can't be granted to ordinary apps, so other
-             apps still can't read or set the clipboard through this receiver. (The
-             old app-signature permission also blocked adb, so these never fired.) -->
+             apps can't pair, read or set the clipboard through this receiver. -->
         <receiver
             android:name=".ClipboardReceiver"
             android:permission="android.permission.DUMP"
@@ -69,8 +89,27 @@
                 <action android:name="clipper.get" />
                 <action android:name="clipper.set" />
                 <action android:name="clipper.ring" />
+                <action android:name="airshare.set_pin" />
+                <action android:name="airshare.scan" />
+                <action android:name="airshare.clip_image" />
+                <action android:name="airshare.clip_file" />
             </intent-filter>
         </receiver>
+
+        <!-- Accept / Decline on the incoming-file notification. -->
+        <receiver
+            android:name=".TransferActionReceiver"
+            android:exported="false" />
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
     </application>
 </manifest>
