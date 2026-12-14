@@ -51,13 +51,13 @@ fi
 # shellcheck disable=SC1091
 source .venv/bin/activate
 
-if ! python3 -c "import objc, watchdog, PIL, PyInstaller" >/dev/null 2>&1; then
+if ! python3 -c "import objc, watchdog, PIL, PyInstaller, cryptography" >/dev/null 2>&1; then
   echo "→ Installing app dependencies (one-time, ~1 min)..."
   python3 -m pip install --quiet --upgrade pip
   python3 -m pip install --quiet \
     pyobjc-framework-Cocoa pyobjc-framework-Quartz \
     pyobjc-framework-Accessibility pyobjc-framework-ApplicationServices \
-    watchdog Pillow pyinstaller
+    watchdog Pillow pyinstaller cryptography
 fi
 
 # --- 4. Build and Install App ------------------------------------------------
