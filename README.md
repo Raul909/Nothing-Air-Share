@@ -12,7 +12,7 @@
 
 *Featuring a custom, minimalist Nothing OS-inspired dot-matrix adaptive icon designed with transparency. It dynamically inverts between light and dark themes to fit perfectly in your browser or phone launcher! Showcasing open-source collaboration and creative interface design.*
 
-[![Download Latest APK](apk/download_latest.svg?v=2.10.0)](https://github.com/Raul909/Nothing-Air-Share/releases/latest/download/NothingAirShare.apk)
+[![Download Latest APK](apk/download_latest.svg?v=2.11.0)](https://github.com/Raul909/Nothing-Air-Share/releases/latest/download/NothingAirShare.apk)
 
 <p align="center">
   <a href="https://github.com/Raul909/Nothing-Air-Share/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/Raul909/Nothing-Air-Share?style=for-the-badge&color=e60012&label=latest"></a>
@@ -32,8 +32,8 @@ Apple keeps AirDrop and Universal Clipboard locked to Apple devices — so your 
 - 📁 **Effortless file sharing** — drag into a folder or use the Share Sheet; files auto‑sort into Pictures / Documents / Downloads
 - 🖱️ **Phone as a trackpad + media remote** — steer your Mac's cursor and playback wirelessly
 - 🔔 **Find My Phone**, 🌙 **Focus / DND sync**, and 🔋 **live battery** right in the menu bar
-- 🔒 **Private by design** — 100% local, PIN‑protected transfers, fully open source
-- 🛡️ **Hardened in v2.10** — injection & path-traversal fixes, crash-proof background service, self-healing connections
+- 🔐 **Paired & encrypted (v2.11)** — devices pair with a PIN that never crosses the network; everything between them is end-to-end encrypted and tamper-proof
+- 🧩 **Never loses your stuff** — checksummed file transfers, automatic Wi‑Fi ↔ ADB fallback, and anything sent while offline is delivered when the other side comes back
 - ⚫️ **Premium Nothing OS aesthetic** — a dot‑matrix menu‑bar app with a custom adaptive icon
 
 > New here? Jump straight to **[Install the Android app](#-install-the-android-companion-app)** and **[Install the macOS daemon](#️-install-the-macos-sync-daemon)**.
@@ -52,15 +52,15 @@ Apple keeps AirDrop and Universal Clipboard locked to Apple devices — so your 
                                      │
                  ┌───────────────────┼──────────────────┐
                  │                   │                  │
-          Wireless ADB         Wi-Fi Direct       Apple Native
-        (Background Sync)      (P2P Sockets)     (AirDrop + UC)
-                 │                   │                  │
+          Wireless ADB         Wi-Fi session      Apple Native
+       (background sync +    (paired, encrypted)  (AirDrop + UC)
+         Wi-Fi fallback)             │                  │
     ┌────────────▼───────┐           │       ┌───────────▼──────────┐
     │   Nothing Phone    │◄──────────┘       │   iPhone / iPad      │
     │                    │                   │                      │
     │  NothingAirShare   │                   │  No app required —   │
     │  Companion App     │                   │  uses native AirDrop │
-    │  (APK v2.10.0)     │                   │  & Universal         │
+    │  (APK v2.11.0)     │                   │  & Universal         │
     │                    │                   │  Clipboard           │
     └────────────────────┘                   └──────────────────────┘
 ```
@@ -69,9 +69,13 @@ Apple keeps AirDrop and Universal Clipboard locked to Apple devices — so your 
 
 | Component | What It Does |
 |---|---|
-| **Android APK** | Native clipboard listener, Share Sheet integration, P2P file sender, card-grid dashboard with trackpad & media remote, Find Phone ring receiver |
-| **macOS Daemon** | Menu bar popover with premium Nothing OS dark/red styling, manages ADB stream, clipboard bridge, Bonjour discovery, TCP command/file server, AirDrop forwarder |
+| **Android APK** | Clipboard bridge, Share Sheet integration, file sender/receiver, card-grid dashboard with trackpad & media remote, Find Phone ring receiver, and a small helper the Mac runs over ADB for background clipboard sync |
+| **macOS Daemon** | Menu bar popover with premium Nothing OS dark/red styling, manages the ADB stream, clipboard bridge, Bonjour discovery, the encrypted session/file server, and the AirDrop forwarder |
 | **iOS** | Zero setup — Apple's native AirDrop and Universal Clipboard flow through the Mac automatically |
+
+Wi‑Fi and ADB back each other up: whichever link is up carries the data, and if
+Wi‑Fi blocks device-to-device traffic the phone reaches the Mac through the ADB
+tunnel instead. The wire protocol is documented in **[PROTOCOL.md](PROTOCOL.md)**.
 
 ---
 
@@ -80,20 +84,19 @@ Apple keeps AirDrop and Universal Clipboard locked to Apple devices — so your 
 ### Option A — Direct Download (Recommended)
 1. Download the latest version to your phone:
 
-   [![Download Latest APK](apk/download_latest.svg?v=2.10.0)](https://github.com/Raul909/Nothing-Air-Share/releases/latest/download/NothingAirShare.apk)
+   [![Download Latest APK](apk/download_latest.svg?v=2.11.0)](https://github.com/Raul909/Nothing-Air-Share/releases/latest/download/NothingAirShare.apk)
 
    **Previous Version:**
-   [![v2.9.1](apk/version_v2.9.1.svg?v=2.9.1)](https://github.com/Raul909/Nothing-Air-Share/releases/download/v2.9.1/NothingAirShare.apk)
+   [![v2.10.0](apk/version_v2.10.0.svg?v=2.10.0)](https://github.com/Raul909/Nothing-Air-Share/releases/download/v2.10.0/NothingAirShare.apk)
 
 2. Open the downloaded file on your Nothing Phone
 3. Tap **Install** (you may need to allow "Install from unknown sources" for your browser)
-4. Open **Nothing AirShare** once to activate background clipboard sync
+4. Open **Nothing AirShare** once to activate background sync
+
+> **Updating from v2.10 or earlier?** Update **both** the phone app and the Mac app — v2.11 uses a new encrypted protocol, so mixed versions won't talk over Wi‑Fi (each side tells you when the other is out of date).
 
 ### Option B — Install Over ADB from Mac
-Once the Mac daemon is running and connected (see below):
-1. Click the `⚫️` menu bar icon to open the popover
-2. Select **Connect ADB** if not connected
-3. Install the APK wirelessly — open it on your phone once
+Once your phone is connected over ADB (see below), install the downloaded APK with `adb install -r NothingAirShare.apk` and open it once on the phone.
 
 ---
 
@@ -119,30 +122,36 @@ You can now launch it anytime from Launchpad or Finder. A **Nothing Dot (`⚫️
 
 ## 🔗 Connect Your Nothing Phone
 
-### First-Time Pairing (One-Time Setup)
+### 1. Pair (one time)
+
+Your Mac and phone share a **pairing PIN**. It is never sent over the network — the devices run a password-authenticated key exchange (SPAKE2) that proves both know it — and it keys the encryption of everything they exchange.
+
+- **Using ADB (recommended):** nothing to do. As soon as the phone is connected over ADB (next step), the Mac hands it the PIN automatically and the phone shows *"Paired with your Mac"*.
+- **Wi‑Fi only:** click `⚫️` → **🔑 PIN** on the Mac to see the 6-digit PIN, then on the phone open **☰ → Settings → Pairing PIN**, type it in and tap **Save Settings**.
+
+You can change the PIN any time from **🔑 PIN** (*Change PIN* or *New Random PIN*); connected phones are signed out and re-pair (automatically over ADB).
+
+### 2. Connect over Wireless ADB (recommended)
+
+ADB unlocks background clipboard sync on Android 10+ and silent file transfers. First-time pairing:
 
 **On your Nothing Phone:**
 1. Go to **Settings > System > Developer options** (If you don't see it, go to *About phone > Software info* and tap *Build number* 7 times to enable it).
 2. Enable **Wireless Debugging** and tap into it.
 3. Tap **Pair device with pairing code** — note the `IP:Port` (e.g. `192.168.x.x:4XXXX`) and the 6-digit Wi-Fi pairing code.
 
-**On your Mac (Visual App Flow):**
+**On your Mac:**
 1. Click the `⚫️` menu bar icon -> click **Connect ADB** at the bottom.
 2. Select **Pair Device**.
 3. Enter the `IP:Port` and the 6-digit pairing code shown on your phone, then click **Pair**.
-4. Once successfully paired, a notification will appear, and you can connect!
 
-*(Alternatively, you can run `adb pair <IP>:<PORT>` in your Mac Terminal and enter the code there).*
+After that, connecting is automatic: turn on **Wireless Debugging** and within seconds the Mac discovers the phone, connects, and the menu bar dot turns solid (`⚪️`). The popover shows **Connected** and which links are up (*Wi‑Fi*, *ADB* or both).
 
-### Connecting & Handshake (After Pairing)
+*If automatic connection does not trigger:* click `⚫️` → **Connect ADB** → **Connect** → enter the Wireless Debugging `IP:Port` shown on the phone's main Wireless Debugging screen.
 
-Once paired, connecting is fully automated:
-1. Turn on **Wireless Debugging** on your Nothing Phone.
-2. Within seconds, the Mac app will automatically discover your phone's connection port and run `adb connect` in the background.
-3. The menu bar dot will turn solid white (`⚪️`), and the Popover panel will show **Connected**.
+### Wi‑Fi without ADB
 
-*If automatic connection does not trigger, you can connect manually:*
-- Click `⚫️` -> click **Connect ADB** -> select **Connect** -> enter your phone's Wireless Debugging `IP:Port` (shown on the main Wireless Debugging screen).
+The phone finds the Mac on its own over Bonjour. If your router blocks discovery, set **☰ → Settings → Manual Mac IP** on the phone.
 
 ---
 
@@ -151,23 +160,34 @@ Once paired, connecting is fully automated:
 ### 📋 Clipboard Sync
 | Direction | How |
 |---|---|
-| **Mac → Phone** | Copy anything on your Mac (`Cmd+C`) — it's instantly pushed to your phone's clipboard. Alternatively, click the **Clipboard** card in the Mac Popover to force sync. |
-| **Phone → Mac** | Copy text on your phone — it appears on your Mac clipboard within ~600ms |
+| **Mac → Phone** | Copy anything on your Mac (`Cmd+C`) — text **and images** land on your phone's clipboard, ready to paste anywhere. Click the **Clipboard** card in the popover to re-send the current clipboard. |
+| **Phone → Mac (ADB connected)** | Copy text in any app — it's on your Mac within about half a second, even with the AirShare app closed. |
+| **Phone → Mac (Wi‑Fi only)** | Android 10+ only lets the app on screen read the clipboard, so: tap **Send clipboard** on the AirShare notification, choose **Send to Mac** in the text-selection menu, share text to AirShare, or just open the app — whatever you copied is sent. |
 | **iPhone → Phone** | Copy on iPhone → Universal Clipboard syncs to Mac → Mac forwards to phone |
-| **Clipboard History** | Click `⚫️` menu bar → View **Clipboard History** list in the popover → click any of the last 3 items to restore and push to phone |
+| **Clipboard History** | Click `⚫️` → **Clipboard History** in the popover → click any of the last 3 items to restore it (and send it to the phone) |
+
+Good to know:
+- **Passwords stay put.** Copies marked secret by password managers (1Password, Bitwarden, Apple Passwords, Android's sensitive flag…) are never synced or kept in history.
+- **Nothing is lost or overwritten by stale data.** A copy made while the other device was unreachable is delivered when it reconnects (within 5 minutes), unless the other side has copied something newer since.
+- **Clipboard Sync off on the phone** really is off — over Wi‑Fi *and* ADB.
+- On Android 12+ you'll see *"Shell pasted from your clipboard"* when you copy on the phone while ADB is connected: that's the background bridge reading the new copy. (Android lets you hide these toasts under *Settings → Privacy → Show clipboard access*.)
 
 ### 📁 File Sharing
 | Direction | How |
 |---|---|
-| **Mac → Phone** | Drag any file into `~/NothingDrop` on your Mac — it's automatically pushed to the phone. Or click **Send Files** in the popover to pick a file. Uses ADB when connected (silent), otherwise Wi-Fi (tap **Accept** on the phone). |
-| **Phone → Mac** | Tap **Share** on any file → choose **Nothing AirShare** (queued and pulled over ADB), or open the app and tap **SEND FILES** (sent straight to your Mac over Wi-Fi when connected, otherwise queued for ADB) |
-| **Phone → Mac (P2P)** | Open app → see your Mac under **Nearby Devices** in the drawer → tap **SEND** → pick file |
-| **Mac → Phone (P2P)** | Click `⚫️` → click **Send File** next to your phone under **Nearby Devices** → pick a file to send |
+| **Mac → Phone** | Drag files into `~/NothingDrop`, or click **Send Files** in the popover (multiple files OK). Over ADB the phone receives them silently in `Download/NothingDrop`; over Wi‑Fi it asks you to **Accept** (as a notification when the app isn't open). If the phone is unreachable, the files are sent as soon as it reconnects. |
+| **Phone → Mac** | Tap **Share → Nothing AirShare** on any file, or open the app → **SEND FILES**. When the Mac has ADB the transfer is silent; otherwise it goes over Wi‑Fi and the Mac asks you to **Accept**. Offline? It's queued and delivered when the Mac is back. |
+| **Phone ↔ Nearby device** | Open the app → ☰ → **Nearby Devices** → **SEND** next to a Mac or phone (on the Mac: **Send File** next to the device in the popover) |
 | **iPhone → Phone** | AirDrop a file from iPhone to Mac — the daemon auto-forwards it to your phone |
-| **Phone → iPhone** | After receiving a file from phone, click the Popover and choose to AirDrop to iOS |
+| **Phone → iPhone** | After receiving a file from the phone, click **AirDrop Last** in the popover |
+
+Every transfer is encrypted and checked end to end (SHA‑256): an interrupted or damaged transfer never leaves a partial file behind, the sender only reports success once the file is safely saved, and nothing is deleted from the source until the copy is complete.
 
 ### 📱 Find My Phone
-Click the **Find Phone** card on the Mac popover dashboard. This will send a wireless broadcast to your Nothing Phone and trigger your system alarm sound out loud at maximum volume for 15 seconds so you can locate it instantly!
+Click the **Find Phone** card on the Mac popover dashboard. Your phone plays its alarm at full volume for 15 seconds (then restores your volume) — over Wi‑Fi or ADB.
+
+### 🌙 Focus Mode Sync
+Turn a **Focus** on or off on your Mac → your phone's **Do Not Disturb** follows (Priority mode, like the phone's own DND tile — alarms still ring). Over ADB this just works; over Wi‑Fi only, enable **☰ → Settings → Focus / Do Not Disturb Sync** and allow *Do Not Disturb access* when asked. When your phone's DND changes on its own, the Mac shows a notification.
 
 ### ⚙️ Command Control
 Click the **Commands** card on the Mac popover dashboard. You can trigger predefined system actions on your Mac, such as:
@@ -178,11 +198,11 @@ Click the **Commands** card on the Mac popover dashboard. You can trigger predef
 - **Put Mac to Sleep**: Sleeps the machine safely.
 
 ### 📁 Smart File Routing (Phone → Mac)
-Files pulled from your phone are automatically sorted:
+Files from your phone are sorted the same way whichever link carried them:
 | File Type | Destination |
 |---|---|
-| Images (`.jpg`, `.png`, `.heic`, etc.) | `~/Pictures/NothingDrop/` |
-| Documents (`.pdf`, `.docx`, `.txt`, etc.) | `~/Documents/NothingDrop/` |
+| Images (`.jpg`, `.png`, `.heic`, …) | `~/Pictures/NothingDrop/` |
+| Documents (`.pdf`, `.docx`, `.txt`, …) | `~/Documents/NothingDrop/` |
 | Everything else | `~/NothingDrop/` |
 
 All received files are indexed by **Spotlight** — find them instantly with `Cmd+Space`.
@@ -190,15 +210,14 @@ All received files are indexed by **Spotlight** — find them instantly with `Cm
 ### 📱 Companion App Features
 | Card | What It Does |
 |---|---|
-| **SEND FILES** | Opens the file picker to send a file to your Mac via Wi-Fi P2P or ADB |
-| **CLIPBOARD SYNC** | Expands an inline text field — type and tap **COPY TO SYNC** to push to Mac |
-| **REMOTE INPUT** | Opens a full-screen trackpad with **Multi-Touch Gestures**: <br>• 1-Finger Tap: Left Click <br>• 2-Finger Tap: Right Click <br>• 2-Finger Swipe Left/Right: Browser Back/Forward <br>• 3-Finger Swipe Up/Down: Mission Control / App Exposé <br>• 3-Finger Swipe Left/Right: Change Desktop Spaces |
-| **MEDIA REMOTE** | Control Mac media playback (Play/Pause, Next, Previous) wirelessly |
-| **☰ Drawer** | Slide open to see discovered nearby devices, settings, and about info |
-| **⚙ Settings Overlay** | Customize options including: <br>• **Font Size Scaling**: Toggle SMALL, MEDIUM (default), or LARGE font scaling sizes globally in real-time. <br>• **Manual Mac IP**: Pin your Mac's IP if your Wi-Fi blocks device discovery (port `53317`). <br>• **Security PIN**: Required for Wi-Fi file transfers — must match the Mac's PIN. <br>• **⚙ Wireless Debugging Button**: Launches Android system Wireless Debugging / developer options panel. |
+| **SEND FILES** | Pick one or more files to send to your Mac (ADB, Wi‑Fi, or queued until it's back) |
+| **CLIPBOARD SYNC** | Expands an inline text field — type and tap **COPY TO SYNC** to copy it and send it to the Mac |
+| **REMOTE INPUT** | Opens a full-screen trackpad with **Multi-Touch Gestures**: <br>• 1-Finger Tap: Left Click (tap twice for a real double-click) <br>• Double-Tap and Drag: Click-and-drag <br>• 2-Finger Tap: Right Click <br>• 2-Finger Swipe Left/Right: Browser Back/Forward <br>• 3-Finger Swipe Up/Down: Mission Control / App Exposé <br>• 3-Finger Swipe Left/Right: Change Desktop Spaces |
+| **MEDIA REMOTE** | Control Mac media playback and volume (Play/Pause, Next, Previous, Volume, Mute) for whatever is playing |
+| **☰ Drawer** | Nearby devices (Macs 💻 and phones 📱), files waiting for the Mac, settings and about info |
+| **⚙ Settings** | • **Pairing PIN** — must match the PIN under 🔑 in the Mac menu (set automatically over ADB) <br>• **Manual Mac IP** — for Wi‑Fi that blocks discovery (port `53317`) <br>• **Clipboard Sync**, **Find My Phone**, **Focus / Do Not Disturb Sync**, **Remote Trackpad** switches <br>• **Font Size** and **Theme** <br>• **⚙ Wireless Debugging** shortcut |
 
-### 🌙 Focus Mode Sync
-Toggle **Do Not Disturb** on your Mac → your Nothing Phone's DND / Zen Mode follows automatically.
+The status card at the top always tells you what's going on: **CONNECTED** (via Wi‑Fi or ADB), **NOT PAIRED**, **WRONG PIN**, or **UPDATE MAC APP**. The same status is on the AirShare notification.
 
 ---
 
@@ -216,17 +235,47 @@ That's it — the `⚫️` dot will quietly appear in your menu bar every time y
 
 ---
 
+## 🔒 Security & Privacy
+
+- **Paired, not open:** a device must prove it knows the pairing PIN before it can read or set your clipboard, move your mouse, or send files. Pairing uses SPAKE2, a password-authenticated key exchange: the PIN never travels over the network, and someone who records your Wi‑Fi traffic — or pretends to be your Mac or phone — still can't test PIN guesses offline. Each guess needs a live attempt, and repeated wrong guesses lock the sender out. New installs get a random PIN.
+- **Encrypted:** every message and file is encrypted with AES‑256‑GCM using keys unique to each connection; tampered, replayed or reordered data is rejected.
+- **Local only:** no cloud, no account, no telemetry. ADB commands are accepted only from the ADB shell (`android.permission.DUMP`).
+- **Your files stay private on the Mac:** settings and clipboard history (`~/.nothing_sync`) are readable only by your user account; the log never contains clipboard text, PINs or pairing codes.
+- **Your PIN is still the key** — change it from **🔑 PIN** if someone else may have seen it.
+
+Details: [PROTOCOL.md](PROTOCOL.md).
+
+---
+
 ## 🩺 Troubleshooting
 
 | Symptom | Fix |
 |---|---|
-| Something isn't syncing | Check the log at `~/.nothing_sync/airshare.log` (timestamped, auto-rotated at 2 MB) |
+| Something isn't syncing | Check the log at `~/.nothing_sync/airshare.log` (timestamped, auto-rotated at 2 MB). On the phone, the status card / notification says what's wrong. |
+| Phone says **NOT PAIRED** or **WRONG PIN** | Click `⚫️` → **🔑 PIN** on the Mac and enter that PIN on the phone under **☰ → Settings → Pairing PIN** — or connect over ADB and it's set for you. The Mac also notifies you when a device tries the wrong PIN. |
+| **UPDATE MAC APP** on the phone, or *"Your phone's AirShare app is out of date"* on the Mac | Install v2.11 on both sides (re-run `setup_mac.command`, install the new APK). |
+| Phone never shows **CONNECTED** | Your router may block Bonjour/mDNS or device-to-device traffic. Connect over ADB (the phone then reaches the Mac through the ADB tunnel), or set **☰ → Settings → Manual Mac IP**. |
+| Copying on the phone doesn't reach the Mac | Connect over ADB for automatic background sync. Without ADB, Android only allows it from the foreground: use **Send clipboard** on the notification or **Send to Mac** in the text-selection menu. |
+| *"Shell pasted from your clipboard"* toasts on the phone | That's the background bridge reading what you just copied (Android 12+). Hide them under *Settings → Privacy → Show clipboard access*, if you like. |
+| Mac Focus doesn't change the phone's DND (Wi‑Fi only) | Enable **Focus / Do Not Disturb Sync** in the phone's Settings and grant *Do Not Disturb access*. |
 | "Already running" notification | Only one copy can run at a time. If you used the old LaunchAgent (`com.nothing.clipboard-sync.plist`), unload it: `launchctl unload ~/Library/LaunchAgents/com.nothing.clipboard-sync.plist` |
-| Phone never shows **Connected to Mac** | Your router may block Bonjour/mDNS. On the phone open **☰ → Settings → Manual Mac IP**, enter the Mac's IP (System Settings → Wi-Fi → Details) and save |
-| Wi-Fi file transfers are rejected | Both sides use the transfer PIN (default `1234`). Set it on the phone in **Settings → Security PIN** and on the Mac in `~/.nothing_sync/config.json` as `"security_pin": "<pin>"` |
-| Find Phone / clipboard push over ADB does nothing | Update the phone app to v2.10.0+ — older builds rejected commands from ADB |
 | Trackpad or media keys don't work | Grant **Accessibility** to *Nothing AirShare* in System Settings → Privacy & Security → Accessibility |
 | `setup_mac.command` says the build failed | Your previous install is untouched; open the `build.log` it points to |
+
+---
+
+## 🧪 Development
+
+```bash
+# Mac side: protocol + daemon tests (uses a throwaway HOME, touches nothing real)
+python3 -m unittest discover tests            # needs the .venv from setup_mac.command
+
+# Android side: protocol tests, incl. live interop with the Python implementation
+cd android
+NAS_INTEROP_PYTHON=../.venv/bin/python3 ./gradlew testDebugUnitTest assembleDebug
+```
+
+The Mac (`airshare_proto.py`) and the phone (`proto/Proto.kt`) implement the same protocol and check the same test vectors — change both together.
 
 ---
 
@@ -234,59 +283,22 @@ That's it — the `⚫️` dot will quietly appear in your menu bar every time y
 
 *Full history: [CHANGELOG.md](CHANGELOG.md)*
 
-### v2.10.0 — Security, Stability & Performance Overhaul
+### v2.11.0 — Paired & Encrypted, Reliable Sync Everywhere
 **Security**
-- Fixed AppleScript injection: crafted clipboard text or file names from a device on the same Wi-Fi could run commands on the Mac.
-- Incoming file names are sanitized (no more `../` escapes); logs no longer contain clipboard text, PINs or pairing codes.
+- Wi‑Fi connections are now paired with a PIN (SPAKE2 — no offline guessing, even by someone recording the traffic) and encrypted end to end. Before, any device on the same Wi‑Fi could read your clipboard as you copied, replace it, move your mouse, or push files.
+- Random pairing PIN for new installs (was a shared `1234`), set automatically over ADB, viewable/changeable from **🔑 PIN**; wrong-PIN attempts are rate-limited and reported.
+- Password-manager copies are never synced or stored; settings and history files are private to your user.
 
-**Stability**
-- Android: fixed crashes on service restart, discovery failure, and files arriving after the app screen closed; transfers never hang waiting for an answer.
-- Mac: ADB timeouts everywhere, single-device pinning (no more "more than one device"), dead wireless-ADB links detected in 30s, single-instance lock, log file.
-- AirDrop forwarding, Find Phone over ADB, Mac → phone image clipboard, **Send Files** without a selected device and the **Manual Mac IP** setting all work again.
-- Wi-Fi fallback for Mac → phone file sends when ADB is down; instant reconnect when Wi-Fi returns; interrupted transfers are cleaned up.
+**Reliability & consistency**
+- Phone → Mac clipboard now works in the background over ADB (the old method doesn't exist on stock Android), plus **Send clipboard** / **Send to Mac** for Wi‑Fi-only setups.
+- Copies made while disconnected — or lost with a dropping connection — are delivered on reconnect (clips are acknowledged); stale clips can't overwrite newer ones, including whatever was on the Mac when it started; no more clipboard ping-pong between Wi‑Fi and ADB.
+- Checksummed, acknowledged file transfers; phone files are deleted only after the Mac has saved them; no more overwriting same-named files on the phone; same folder routing for every path.
+- Automatic fallbacks: Wi‑Fi ↔ ADB tunnel for the session, ADB ↔ Wi‑Fi ↔ queue for files, with retries.
+- Fixed: media keys from the phone (never worked), click-and-drag, double-click, Focus/DND sync (both directions), **Send File** to nearby devices on the Mac, Wi‑Fi transfers to the Mac being declined without a dialog, transfers to the phone being declined when the app was closed, files shared twice after rotating the phone, the phone's Clipboard Sync switch being ignored.
 
-**Performance**
-- Non-blocking notifications (smooth trackpad), clipboard watcher and popover only work when something changed, cached history and icons, no 1s polling on the phone while the app is hidden.
-
-### v2.9.1 — Remote Gestures & Media Fixes
-**Multi-Touch Gestures**
-- Trackpad now supports 2-finger horizontal swipes for **Browser Back/Forward**.
-- Added 3-finger swipe gestures for **Mission Control, App Exposé, and Space Switching**.
-- Fixed macOS media keys (Play/Pause/Volume) not registering on modern macOS versions.
-- Fixed "Find Phone" alert missing in the new TCP transport.
-
-### v2.9.0 — Unified Transport & Native macOS App
-
-**Native macOS Experience**
-- Bundled the Python daemon into a native standalone `Nothing AirShare.app` using PyInstaller.
-- App runs natively in the background (Menu Bar Accessory mode) with no Terminal required.
-- Easy 1-click installation via `setup_mac.command`.
-
-### v2.8.0 — Connection Stability, Menu Bar Sync & Latency Optimization
-
-**Connection Stability**
-- Fixed random socket drops caused by incomplete `recv()` reads — added reliable `recv_exact()` helper
-- Android command socket (trackpad/media) now auto-reconnects with exponential backoff (3 retries)
-- Added connection state lock to prevent race conditions between Bonjour auto-discovery and ADB monitor
-- File transfer timeout now scales dynamically with file size (no more timeouts on large files)
-- Android TCP server retries binding with backoff if port is occupied
-- Socket errors are now surfaced to the Android UI with automatic reconnection
-
-**Menu Bar Popover**
-- Popover now auto-refreshes every 2 seconds while open (clipboard history, devices, battery update live)
-- Clipboard history shows 3 items (was 2) — matches documentation
-- Nearby devices shows up to 3 (was 2)
-- Fixed memory leak from button maps growing without bound on each refresh
-- Battery display no longer flickers from duplicate updates
-
-**Latency Optimization**
-- Phone→Mac clipboard sync reduced from ~2s to ~600ms (3.3× faster)
-- Trackpad input uses binary protocol (9 bytes vs ~50 bytes JSON) with 16ms move coalescing for ~60fps
-- `TCP_NODELAY` enabled on Mac TCP server — eliminates up to 200ms Nagle buffering
-- File transfer buffers increased from 64KB to 256KB for better Wi-Fi throughput
-- Removed redundant `dumpsys battery` ADB polling — uses real-time Android TCP broadcasts only
-- Battery broadcasts debounced to 30s intervals to prevent socket storms
-- Files sent from Android now stream directly from URI without cache copy (saves memory + storage)
+### v2.10.0 — Security, Stability & Performance Overhaul
+- AppleScript injection and path-traversal fixes; logs no longer contain clipboard text, PINs or pairing codes.
+- ADB timeouts, single-device pinning, dead-link detection, single-instance lock, log file; crash fixes on the phone; Wi‑Fi fallback for Mac → phone files.
 
 ---
 

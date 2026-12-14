@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Images copied on the Mac are put on the phone's clipboard through this provider. -->
+<paths>
+    <cache-path name="clips" path="clips/" />
+</paths>

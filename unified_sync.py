@@ -1,202 +1,67 @@
-import time
-import subprocess
-import os
-import shutil
-import threading
-import json
-import sqlite3
+"""Nothing AirShare — macOS menu-bar daemon.
+
+Bridges the Mac and a Nothing phone: two-way clipboard, files (Wi-Fi, ADB and
+AirDrop forwarding), Focus/DND, Find Phone, and the phone as trackpad / media
+remote. The wire protocol lives in airshare_proto.py (see PROTOCOL.md).
+"""
+
 import base64
-import socket
-import struct
-import hmac
-import shlex
-import sys
 import fcntl
+import hashlib
+import json
+import math
+import os
 import queue
+import secrets
+import shlex
+import shutil
+import socket
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+
 from AppKit import (
-    NSApplication, NSStatusBar, NSMenu, NSMenuItem,
+    NSApplication, NSStatusBar, NSMenu,
     NSVariableStatusItemLength, NSWorkspace,
     NSPasteboard, NSStringPboardType, NSFilenamesPboardType,
     NSTIFFPboardType, NSImage, NSBitmapImageRep, NSPNGFileType,
     NSSharingService, NSSharingServiceNameSendViaAirDrop,
     NSPopover, NSViewController, NSView, NSTextField, NSColor,
     NSFont, NSButton, NSBezelStyleRounded, NSVisualEffectView,
-    NSAppearance, NSProgressIndicator, NSTrackingArea,
-    NSRectFill, NSBezierPath, NSAlert, NSPopUpButton,
-    NSImageLeft, NSPopoverBehaviorTransient, NSMinYEdge,
+    NSAppearance, NSTrackingArea, NSBezierPath, NSAlert, NSPopUpButton,
     NSMutableAttributedString, NSForegroundColorAttributeName,
-    NSFontAttributeName, NSPasteboardTypePNG
+    NSFontAttributeName, NSPasteboardTypePNG, NSEvent, NSOpenPanel,
+    NSModalPanelRunLoopMode, NSWorkspaceDidWakeNotification,
+    NSApplicationActivationPolicyAccessory,
 )
-from Foundation import NSObject, NSURL, NSNetService, NSNetServiceBrowser
+from Foundation import NSObject, NSURL, NSNetService, NSNetServiceBrowser, NSTimer, NSRunLoop, NSData
 import objc
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 from ApplicationServices import AXIsProcessTrusted, AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt
 import Quartz
-from Quartz import CGEventCreateMouseEvent, CGEventPost, kCGEventMouseMoved, kCGEventLeftMouseDown, kCGEventLeftMouseUp, kCGMouseButtonLeft, kCGHIDEventTap
 
-last_accessibility_warning_time = 0
-
-# Connection state lock to prevent Bonjour auto-connect and monitor loop from racing (C3)
-adb_connect_lock = threading.Lock()
-adb_connecting = False
-
-def recv_exact(sock, n):
-    """Reliably receive exactly n bytes from a socket, looping until complete.
-    Returns the data or raises an exception if the connection closes early."""
-    data = bytearray()
-    while len(data) < n:
-        chunk = sock.recv(n - len(data))
-        if not chunk:
-            raise ConnectionError(f"Connection closed after {len(data)}/{n} bytes")
-        data.extend(chunk)
-    return bytes(data)
-
-_ax_trusted = None
-def _ax_ok():
-    global _ax_trusted
-    if _ax_trusted: return True
-    if AXIsProcessTrusted():
-        _ax_trusted = True
-        return True
-    
-    global last_accessibility_warning_time
-    now = time.time()
-    if now - last_accessibility_warning_time > 60:
-        last_accessibility_warning_time = now
-        print("[Accessibility] Missing permission")
-        send_mac_notification(
-            "Accessibility Permission Required",
-            "Please enable Python/Terminal in System Settings -> Privacy & Security -> Accessibility."
-        )
-        AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: True})
-    return False
-
-def move_mouse(dx, dy):
-    try:
-        if not _ax_ok(): return
-        loc = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
-        new_x = loc.x + dx * 1.5
-        new_y = loc.y + dy * 1.5
-        event = CGEventCreateMouseEvent(None, kCGEventMouseMoved, (new_x, new_y), 0)
-        CGEventPost(Quartz.kCGHIDEventTap, event)
-    except Exception as e:
-        print(f"[Mouse Control] Error: {e}")
-
-def click_mouse():
-    try:
-        if not _ax_ok(): return
-        loc = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
-        down = CGEventCreateMouseEvent(None, kCGEventLeftMouseDown, (loc.x, loc.y), kCGMouseButtonLeft)
-        up = CGEventCreateMouseEvent(None, kCGEventLeftMouseUp, (loc.x, loc.y), kCGMouseButtonLeft)
-        CGEventPost(Quartz.kCGHIDEventTap, down)
-        CGEventPost(Quartz.kCGHIDEventTap, up)
-    except Exception as e:
-        print(f"[Mouse Control] Error: {e}")
-
-def set_mouse_button(down):
-    try:
-        if not _ax_ok(): return
-        loc = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
-        ev_type = Quartz.kCGEventLeftMouseDown if down else Quartz.kCGEventLeftMouseUp
-        ev = Quartz.CGEventCreateMouseEvent(None, ev_type, loc, Quartz.kCGMouseButtonLeft)
-        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
-    except Exception as e: pass
-
-def right_click_mouse():
-    try:
-        if not _ax_ok(): return
-        loc = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
-        down = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventRightMouseDown, loc, Quartz.kCGMouseButtonRight)
-        up = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventRightMouseUp, loc, Quartz.kCGMouseButtonRight)
-        Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
-        Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
-    except Exception as e: pass
-
-def scroll_wheel(dx, dy):
-    try:
-        if not _ax_ok(): return
-        loc = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
-        ev = Quartz.CGEventCreateScrollWheelEvent(None, Quartz.kCGScrollEventUnitPixel, 2, int(dy * 15), int(dx * 15))
-        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
-    except Exception as e:
-        print(f"[Scroll] Error: {e}")
-
-def _post_aux_key(key_code):
-    NX_SYSDEFINED = 8
-    event = Quartz.CGEventCreate(None)
-    loc = Quartz.CGEventGetLocation(event)
-    ev_down = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventOtherMouseDown, loc, 0)
-    Quartz.CGEventSetType(ev_down, NX_SYSDEFINED)
-    Quartz.CGEventSetIntegerValueField(ev_down, Quartz.kCGEventSourceUserData, 0)
-    Quartz.CGEventSetIntegerValueField(ev_down, Quartz.kCGKeyboardEventAutorepeat, 0)
-    Quartz.CGEventSetIntegerValueField(ev_down, 109, (key_code << 16) | (0xa << 8))
-    ev_up = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventOtherMouseUp, loc, 0)
-    Quartz.CGEventSetType(ev_up, NX_SYSDEFINED)
-    Quartz.CGEventSetIntegerValueField(ev_up, Quartz.kCGEventSourceUserData, 0)
-    Quartz.CGEventSetIntegerValueField(ev_up, Quartz.kCGKeyboardEventAutorepeat, 0)
-    Quartz.CGEventSetIntegerValueField(ev_up, 109, (key_code << 16) | (0xb << 8))
-    Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_down)
-    Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_up)
-
-def simulate_key_combo(keycode, flags=None):
-    if not _ax_ok(): return
-    ev_down = Quartz.CGEventCreateKeyboardEvent(None, keycode, True)
-    ev_up = Quartz.CGEventCreateKeyboardEvent(None, keycode, False)
-    if flags:
-        flag_mask = 0
-        for f in flags:
-            flag_mask |= f
-        Quartz.CGEventSetFlags(ev_down, flag_mask)
-        Quartz.CGEventSetFlags(ev_up, flag_mask)
-    Quartz.CGEventPost(Quartz.kCGSessionEventTap, ev_down)
-    Quartz.CGEventPost(Quartz.kCGSessionEventTap, ev_up)
-
-def simulate_media_key(key):
-    try:
-        if not _ax_ok(): return
-        if key == "browser_back":
-            simulate_key_combo(33, [Quartz.kCGEventFlagMaskCommand])
-            return
-        elif key == "browser_forward":
-            simulate_key_combo(30, [Quartz.kCGEventFlagMaskCommand])
-            return
-        elif key == "mission_control":
-            simulate_key_combo(126, [Quartz.kCGEventFlagMaskControl])
-            return
-        elif key == "app_expose":
-            simulate_key_combo(125, [Quartz.kCGEventFlagMaskControl])
-            return
-        elif key == "space_left":
-            simulate_key_combo(123, [Quartz.kCGEventFlagMaskControl])
-            return
-        elif key == "space_right":
-            simulate_key_combo(124, [Quartz.kCGEventFlagMaskControl])
-            return
-
-        keys = {
-            "play_pause": 16,
-            "next": 17,
-            "prev": 18,
-            "vol_up": 0,
-            "vol_down": 1,
-            "mute": 7
-        }
-        code = keys.get(key)
-        if code is not None:
-            _post_aux_key(code)
-    except Exception as e:
-        print(f"[Media] Error: {e}")
+import airshare_proto as proto
 
 # Ensure Homebrew and common directories are in PATH for subprocess calls
 for p in ["/opt/homebrew/bin", "/usr/local/bin"]:
     if p not in os.environ.get("PATH", ""):
         os.environ["PATH"] = f"{p}:{os.environ.get('PATH', '')}"
 
-# Configuration
-APP_VERSION = "2.10.0"
+# ── Configuration ───────────────────────────────────────────────────────────
+APP_VERSION = "2.11.0"
 DROP_ZONE_MAC = os.path.expanduser("~/NothingDrop")
+PICTURES_DROP = os.path.expanduser("~/Pictures/NothingDrop")
+DOCUMENTS_DROP = os.path.expanduser("~/Documents/NothingDrop")
 DROP_ZONE_ANDROID = "/sdcard/Download/NothingDrop"
+ANDROID_APP_DIR = "/sdcard/Android/data/com.nothing.airshare/files"
+ANDROID_TO_MAC = f"{ANDROID_APP_DIR}/ToMac"
+ANDROID_INBOX = f"{ANDROID_APP_DIR}/inbox"
 TEMP_DIR = os.path.expanduser("~/.nothing_sync_temp")
 CONFIG_DIR = os.path.expanduser("~/.nothing_sync")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
@@ -205,27 +70,62 @@ LOG_FILE = os.path.join(CONFIG_DIR, "airshare.log")
 LOG_MAX_BYTES = 2 * 1024 * 1024
 
 # ── Network constants (single source of truth) ──────────────────────────────
-# LAN duplex session port: the Mac TCP server listens here and the phone opens a
-# persistent connection to it. All clip/dnd/battery/command/file messages flow
-# over this one socket. See PeerSession below.
+# The Mac listens here for the phone's persistent session and for file
+# transfers. Every connection is authenticated with the pairing PIN and
+# encrypted (airshare_proto / PROTOCOL.md).
 LAN_PORT = 53317
-# ADB reverse-forward endpoints used only for the optional ADB fallback command
-# path: `adb reverse tcp:ADB_REVERSE_PORT tcp:LAN_PORT` maps a phone-local port
-# to the Mac server so the phone can reach the Mac over 127.0.0.1 via USB/ADB.
+# `adb reverse tcp:ADB_REVERSE_PORT tcp:LAN_PORT` lets the phone reach the same
+# server through 127.0.0.1 when Wi-Fi blocks device-to-device traffic.
 ADB_REVERSE_PORT = 53319
-# Protocol
-PROTO_VERSION = 1
 HEARTBEAT_INTERVAL = 15.0   # seconds between pings on an idle session
-HEARTBEAT_TIMEOUT = 35.0    # drop a session with no traffic for this long
+SESSION_TIMEOUT = 45.0      # drop a session with no traffic for this long
 # ADB fallback reconnect: give up on the cached address after this many tries
 # (the wireless-debugging port rotates, so a stale address never recovers). Once
 # exhausted we wait for Bonjour to re-discover the phone and trigger a fresh connect.
 MAX_ADB_RECONNECT_ATTEMPTS = 5
+MAX_CONNECTIONS = 24        # concurrent inbound sockets (bounds thread count)
+PENDING_CLIP_MAX_AGE = 300.0  # an undelivered copy older than this isn't resent
+ADB_STREAM_STALL_TIMEOUT = 30.0  # TICK arrives every ~5s; silence means a dead link
 
-# Ensure directories exist
-os.makedirs(DROP_ZONE_MAC, exist_ok=True)
-os.makedirs(TEMP_DIR, exist_ok=True)
-os.makedirs(CONFIG_DIR, exist_ok=True)
+AIRSHARE_PACKAGE = "com.nothing.airshare"
+AIRSHARE_RECEIVER = "com.nothing.airshare/.ClipboardReceiver"
+SHELL_BRIDGE_CLASS = "com.nothing.airshare.ShellBridge"
+# Result code the app's ADB receiver answers with. `am broadcast` reports
+# result=0 even when nothing received it (app missing or too old), so 0 can't
+# mean success.
+RECEIVER_OK = "result=165"
+LEGACY_HELPER_RECEIVER = "com.potatodigua.clipboardhelper/.ClipperReceiver"
+
+# Password managers mark what they copy with these pasteboard types
+# (nspasteboard.org). Such clips are never synced or stored in history.
+CONCEALED_PASTEBOARD_TYPES = {
+    "org.nspasteboard.ConcealedType",
+    "org.nspasteboard.TransientType",
+    "org.nspasteboard.AutoGeneratedType",
+    "com.agilebits.onepassword",
+    "de.petermaurer.TransientPasteboardType",
+    "Pasteboard generator type",
+}
+
+MEDIA_KEYS = {"play_pause": 16, "next": 17, "prev": 18, "vol_up": 0, "vol_down": 1, "mute": 7}
+KEY_COMBOS = {
+    "browser_back": (33, Quartz.kCGEventFlagMaskCommand),
+    "browser_forward": (30, Quartz.kCGEventFlagMaskCommand),
+    "mission_control": (126, Quartz.kCGEventFlagMaskControl),
+    "app_expose": (125, Quartz.kCGEventFlagMaskControl),
+    "space_left": (123, Quartz.kCGEventFlagMaskControl),
+    "space_right": (124, Quartz.kCGEventFlagMaskControl),
+}
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif", ".bmp", ".tiff", ".tif", ".dng"}
+DOCUMENT_EXTENSIONS = {".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt", ".txt", ".csv",
+                       ".rtf", ".md", ".pages", ".numbers", ".key", ".odt", ".ods", ".odp", ".epub"}
+# Partial downloads/copies that must not be forwarded until they're renamed.
+TEMP_SUFFIXES = (".part", ".crdownload", ".download", ".tmp", ".partial")
+
+for _d in (DROP_ZONE_MAC, TEMP_DIR, CONFIG_DIR):
+    os.makedirs(_d, exist_ok=True)
+
 
 def remove_quietly(path):
     try:
@@ -233,28 +133,60 @@ def remove_quietly(path):
     except OSError:
         pass
 
-# Clipboard images left behind by earlier versions (one PNG per copy, never deleted)
+
+def secure_private_files():
+    """config.json holds the pairing PIN and history.db the clipboard history:
+    keep both readable by this user only (they used to be world-readable)."""
+    for path, mode in ((CONFIG_DIR, 0o700), (TEMP_DIR, 0o700), (CONFIG_FILE, 0o600),
+                       (CONFIG_FILE + ".bak", 0o600), (DB_FILE, 0o600), (LOG_FILE, 0o600),
+                       (LOG_FILE + ".1", 0o600)):
+        try:
+            if os.path.exists(path):
+                os.chmod(path, mode)
+        except OSError:
+            pass
+
+
+# Clipboard images and pulls left behind by earlier versions
 for _name in os.listdir(TEMP_DIR):
-    if _name.startswith("clip_img_"):
+    if _name.startswith(("clip_img_", ".pull-")):
         remove_quietly(os.path.join(TEMP_DIR, _name))
 
-# Global sync state
-CURRENT_CLIPBOARD_CONTENT = ""
-sync_state_lock = threading.Lock()
-LAST_CHANGE_COUNT = -1
+
+def clean_label(value, limit=64):
+    """A peer-supplied display string, minus control characters."""
+    text = "".join(c for c in str(value or "") if c >= " " and c != "\x7f").strip()
+    return text[:limit]
+
+
+def get_computer_name():
+    try:
+        res = subprocess.run(["scutil", "--get", "ComputerName"], capture_output=True,
+                             encoding="utf-8", errors="replace", timeout=5)
+        name = clean_label(res.stdout)
+        if res.returncode == 0 and name:
+            return name
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return "Mac"
+
+
+MAC_NAME = get_computer_name()
+
+# ── Global state ────────────────────────────────────────────────────────────
+LAST_CHANGE_COUNT = -1          # pasteboard changeCount we've already handled (main thread)
 app_delegate = None
 db = None
 bonjour_manager = None
+adb_bridge = None               # the running `adb shell` stream (see AdbBridge)
+# The phone's "Clipboard Sync" switch as reported over ADB (the session reports
+# it per connection), so the ADB path honours it too.
+adb_phone_clip_sync = True
+LAST_RECEIVED_FILE = None       # newest file received from the phone (AirDrop button)
 
-# Live duplex sessions to connected phones, keyed by peer name. Populated when a
-# phone sends a `hello` over the LAN socket (see handle_mac_incoming_connection).
+# Live duplex sessions to connected phones, keyed by the phone's id.
 peer_sessions = {}
 peer_sessions_lock = threading.Lock()
-
-# Helper app configuration for Option B clipboard sync
-HELPER_PACKAGE = "com.nothing.airshare"
-HELPER_RECEIVER = "com.nothing.airshare/.ClipboardReceiver"
-AIRSHARE_RECEIVER = "com.nothing.airshare/.ClipboardReceiver"
 
 # Connection state is the union of two independent links: the ADB stream and the
 # LAN session(s). Each source flips its own flag and calls refresh_connection_state.
@@ -264,9 +196,274 @@ adb_link_up = False
 # phone listed twice (USB + Wi-Fi, or mDNS name + IP:port) makes every
 # `adb shell` fail with "more than one device/emulator".
 ADB_SERIAL = None
+# The AirShare install id of the phone on ADB (the app writes it where the shell
+# can read it). Compared with the session's id, it tells whether ADB and Wi-Fi
+# reach the same phone — an emulator or tablet on ADB must not get its files.
+ADB_DEVICE_ID = None
+
+# Connection state lock to prevent Bonjour auto-connect and monitor loop from racing
+adb_connect_lock = threading.Lock()
+adb_connecting = False
+
+# ── Notifications ───────────────────────────────────────────────────────────
+# Untrusted text (clipboard contents, peer-supplied file names) is passed to
+# osascript as argv, never spliced into the script source.
+NOTIFY_SCRIPT = 'on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run'
+
+# Launching osascript takes 100-300ms, so notifications are queued to one worker
+# instead of blocking the caller (often a session reader carrying trackpad input).
+_notify_queue = queue.Queue(maxsize=32)
 
 
-def adb(*args, timeout=15, text=True, device=True):
+def _post_notification(title, message):
+    try:
+        subprocess.run(["osascript", "-e", NOTIFY_SCRIPT, title, message],
+                       capture_output=True, timeout=10)
+    except Exception as e:
+        print(f"[Notification] Failed to send macOS notification: {e}")
+
+
+def _notification_worker():
+    while True:
+        _post_notification(*_notify_queue.get())
+
+
+threading.Thread(target=_notification_worker, daemon=True, name="notifications").start()
+
+
+def send_mac_notification(title, message, wait=False):
+    if wait:
+        _post_notification(str(title), str(message))
+        return
+    try:
+        _notify_queue.put_nowait((str(title), str(message)))
+    except queue.Full:
+        pass  # a burst is already queued; dropping one beats blocking the caller
+
+
+_notify_once_times = {}
+
+
+def notify_rate_limited(key, interval, title, message):
+    """At most one notification per `key` every `interval` seconds."""
+    now = time.monotonic()
+    if now - _notify_once_times.get(key, -1e9) < interval:
+        return
+    _notify_once_times[key] = now
+    send_mac_notification(title, message)
+
+
+# ── Remote input (trackpad, keys) ───────────────────────────────────────────
+_ax_trusted_at = 0.0
+_ax_warned_at = 0.0
+
+
+def _ax_ok():
+    """Accessibility is needed to post input events. The answer is cached for
+    30s (this runs for every trackpad move) but re-checked so a revoked or
+    newly granted permission is noticed."""
+    global _ax_trusted_at, _ax_warned_at
+    now = time.monotonic()
+    if now - _ax_trusted_at < 30:
+        return True
+    if AXIsProcessTrusted():
+        _ax_trusted_at = now
+        return True
+    if now - _ax_warned_at > 60:
+        _ax_warned_at = now
+        print("[Accessibility] Missing permission")
+        send_mac_notification(
+            "Accessibility Permission Required",
+            "Enable Nothing AirShare in System Settings → Privacy & Security → Accessibility.")
+        AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: True})
+    return False
+
+
+_mouse_lock = threading.Lock()
+_left_button_down = False
+_last_click = (0.0, 0.0, 0.0, 0)   # time, x, y, click count
+_scroll_residual = [0.0, 0.0]
+_display_box = (0.0, None)
+
+
+def _cursor():
+    return Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
+
+
+def _clamp_to_displays(x, y):
+    """Keep the pointer on a screen: synthetic events don't clamp themselves, and
+    a drag far off-screen confuses the app being dragged in."""
+    global _display_box
+    now = time.monotonic()
+    if _display_box[1] is None or now - _display_box[0] > 5:
+        box = None
+        try:
+            err, ids, count = Quartz.CGGetActiveDisplayList(16, None, None)
+            rects = [Quartz.CGDisplayBounds(d) for d in ids[:count]] if not err else []
+            if rects:
+                box = (min(r.origin.x for r in rects), min(r.origin.y for r in rects),
+                       max(r.origin.x + r.size.width for r in rects) - 1,
+                       max(r.origin.y + r.size.height for r in rects) - 1)
+        except Exception:
+            box = None
+        _display_box = (now, box)
+    box = _display_box[1]
+    if not box:
+        return x, y
+    return min(max(x, box[0]), box[2]), min(max(y, box[1]), box[3])
+
+
+def _post(ev):
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+
+
+def _finite(dx, dy, limit=2000.0):
+    if not (math.isfinite(dx) and math.isfinite(dy)):
+        return None
+    return max(-limit, min(limit, dx)), max(-limit, min(limit, dy))
+
+
+def move_mouse(dx, dy):
+    d = _finite(dx, dy)
+    if d is None or not _ax_ok():
+        return
+    try:
+        loc = _cursor()
+        x, y = _clamp_to_displays(loc.x + d[0] * 1.5, loc.y + d[1] * 1.5)
+        with _mouse_lock:
+            dragging = _left_button_down
+        # While the button is held, apps only follow LeftMouseDragged events —
+        # plain MouseMoved made double-tap-and-drag do nothing.
+        etype = Quartz.kCGEventLeftMouseDragged if dragging else Quartz.kCGEventMouseMoved
+        _post(Quartz.CGEventCreateMouseEvent(None, etype, (x, y), Quartz.kCGMouseButtonLeft))
+    except Exception as e:
+        print(f"[Mouse Control] Error: {e}")
+
+
+def _next_click_count(loc):
+    """Click count for this click, so two quick taps become a real double-click
+    (synthetic events otherwise always report a single click)."""
+    global _last_click
+    now = time.monotonic()
+    t, x, y, n = _last_click
+    same = (now - t <= NSEvent.doubleClickInterval() and abs(loc.x - x) <= 5 and abs(loc.y - y) <= 5)
+    n = min(n + 1, 3) if same else 1
+    _last_click = (now, loc.x, loc.y, n)
+    return n
+
+
+def _button_events(kind, loc, clicks):
+    if kind == "left":
+        types, button = (Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp), Quartz.kCGMouseButtonLeft
+    else:
+        types, button = (Quartz.kCGEventRightMouseDown, Quartz.kCGEventRightMouseUp), Quartz.kCGMouseButtonRight
+    events = []
+    for t in types:
+        ev = Quartz.CGEventCreateMouseEvent(None, t, loc, button)
+        Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventClickState, clicks)
+        events.append(ev)
+    return events
+
+
+def click_mouse():
+    if not _ax_ok():
+        return
+    try:
+        loc = _cursor()
+        with _mouse_lock:
+            clicks = _next_click_count(loc)
+        for ev in _button_events("left", loc, clicks):
+            _post(ev)
+    except Exception as e:
+        print(f"[Mouse Control] Error: {e}")
+
+
+def set_mouse_button(down):
+    global _left_button_down, _last_click
+    if not _ax_ok():
+        return
+    try:
+        loc = _cursor()
+        with _mouse_lock:
+            if down == _left_button_down:
+                return
+            _left_button_down = down
+            # A drag must start as a single click: click count 2 on mouse-down
+            # makes Finder open the file instead of dragging it.
+            _last_click = (0.0, 0.0, 0.0, 0)
+        down_ev, up_ev = _button_events("left", loc, 1)
+        _post(down_ev if down else up_ev)
+    except Exception as e:
+        print(f"[Mouse Control] Error: {e}")
+
+
+def release_mouse_button():
+    """Never leave the button stuck down when the phone disconnects mid-drag."""
+    if _left_button_down:
+        set_mouse_button(False)
+
+
+def right_click_mouse():
+    if not _ax_ok():
+        return
+    try:
+        for ev in _button_events("right", _cursor(), 1):
+            _post(ev)
+    except Exception as e:
+        print(f"[Mouse Control] Error: {e}")
+
+
+def scroll_wheel(dx, dy):
+    d = _finite(dx, dy, limit=500.0)
+    if d is None or not _ax_ok():
+        return
+    try:
+        # Carry sub-pixel remainders so slow two-finger scrolls still move.
+        _scroll_residual[0] += d[0] * 15
+        _scroll_residual[1] += d[1] * 15
+        px, py = int(_scroll_residual[0]), int(_scroll_residual[1])
+        _scroll_residual[0] -= px
+        _scroll_residual[1] -= py
+        if px or py:
+            _post(Quartz.CGEventCreateScrollWheelEvent(None, Quartz.kCGScrollEventUnitPixel, 2, py, px))
+    except Exception as e:
+        print(f"[Scroll] Error: {e}")
+
+
+def _post_aux_key(key_code):
+    """System-defined (NX_SYSDEFINED = 14, subtype 8) media key down + up. The
+    old code set the event type to 8 (NX_MOUSEENTERED), so the Mac ignored every
+    play/pause/next/volume press from the phone."""
+    for down in (True, False):
+        state = 0xa if down else 0xb
+        ev = NSEvent.otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2_(
+            14, (0, 0), state << 8, 0, 0, None, 8, (key_code << 16) | (state << 8), -1)
+        _post(ev.CGEvent())
+
+
+def simulate_key_combo(keycode, flags):
+    ev_down = Quartz.CGEventCreateKeyboardEvent(None, keycode, True)
+    ev_up = Quartz.CGEventCreateKeyboardEvent(None, keycode, False)
+    Quartz.CGEventSetFlags(ev_down, flags)
+    Quartz.CGEventSetFlags(ev_up, flags)
+    Quartz.CGEventPost(Quartz.kCGSessionEventTap, ev_down)
+    Quartz.CGEventPost(Quartz.kCGSessionEventTap, ev_up)
+
+
+def simulate_media_key(key):
+    if not _ax_ok():
+        return
+    try:
+        if key in KEY_COMBOS:
+            simulate_key_combo(*KEY_COMBOS[key])
+        elif key in MEDIA_KEYS:
+            _post_aux_key(MEDIA_KEYS[key])
+    except Exception as e:
+        print(f"[Media] Error: {e}")
+
+
+# ── ADB ─────────────────────────────────────────────────────────────────────
+def adb(*args, timeout=15, text=True, device=True, input=None):
     """Run an adb command with a timeout so a wedged adb server can't hang a
     worker thread forever. Never raises; a timeout returns returncode 124."""
     cmd = ["adb"]
@@ -274,8 +471,11 @@ def adb(*args, timeout=15, text=True, device=True):
         cmd += ["-s", ADB_SERIAL]
     cmd += [str(a) for a in args]
     empty = "" if text else b""
+    # Explicit UTF-8: the bundled app has no locale, and non-ASCII file names
+    # used to raise UnicodeDecodeError and kill the calling thread.
+    kwargs = {"encoding": "utf-8", "errors": "replace"} if text else {}
     try:
-        return subprocess.run(cmd, capture_output=True, text=text, timeout=timeout)
+        return subprocess.run(cmd, capture_output=True, timeout=timeout, input=input, **kwargs)
     except subprocess.TimeoutExpired:
         print(f"[ADB] Timed out after {timeout}s: adb {' '.join(cmd[1:4])}")
         return subprocess.CompletedProcess(cmd, 124, empty, "timeout" if text else b"timeout")
@@ -297,57 +497,174 @@ def list_adb_devices():
 
 def pick_adb_device(serials):
     """Prefer the current serial, then the last address we connected to, then a
-    plain IP:port entry (stable for the session) over an mDNS service name."""
+    device that has AirShare installed (not an emulator or another tablet), then
+    a plain IP:port entry (stable for the session) over an mDNS service name."""
     if ADB_SERIAL in serials:
         return ADB_SERIAL
     last = load_config().get("last_address")
     if last in serials:
         return last
+    if len(serials) > 1:
+        for s in serials:
+            res = adb("-s", s, "shell", f"pm path {AIRSHARE_PACKAGE}", device=False, timeout=10)
+            if res.returncode == 0 and "package:" in res.stdout:
+                return s
     for s in serials:
         if ":" in s and not s.startswith("adb-"):
             return s
     return serials[0] if serials else None
 
 
-def refresh_connection_state():
-    if app_delegate:
-        app_delegate.set_connected(adb_link_up or has_live_session())
+def read_adb_device_id():
+    """The AirShare install id the app publishes for the shell (None if unknown)."""
+    res = adb("shell", f"cat {shlex.quote(ANDROID_APP_DIR + '/.device_id')}", timeout=5)
+    value = res.stdout.strip()
+    return value if res.returncode == 0 and 0 < len(value) <= 64 and value.isprintable() else None
 
-# Config helpers
-def save_config(config):
-    try:
-        with open(CONFIG_FILE, "w") as f:
-            json.dump(config, f)
-    except Exception as e:
-        print(f"[Config] Error saving config: {e}")
 
-def load_config():
-    if os.path.exists(CONFIG_FILE):
+def airshare_apk_path():
+    """Path of the installed AirShare APK on the phone, or None."""
+    res = adb("shell", f"pm path {AIRSHARE_PACKAGE}", timeout=10)
+    for line in res.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("package:") and line.endswith("base.apk"):
+            return line[len("package:"):]
+    for line in res.stdout.splitlines():
+        if line.strip().startswith("package:"):
+            return line.strip()[len("package:"):]
+    return None
+
+
+def provision_pin_over_adb():
+    """Give the phone app the Mac's PIN through ADB (only the ADB shell may send
+    this broadcast), so pairing needs no typing for ADB users."""
+    res = adb("shell", f"am broadcast -n {AIRSHARE_RECEIVER} -a airshare.set_pin -f 32 "
+                       f"--es pin {shlex.quote(get_pin())}", timeout=10)
+    if res.returncode == 0 and RECEIVER_OK in res.stdout:
+        if "updated" in res.stdout:
+            print("[Pairing] Sent the PIN to the phone over ADB")
+    elif res.returncode != 0:
+        print(f"[Pairing] Couldn't send the PIN over ADB: {(res.stderr or res.stdout).strip()[:200]}")
+
+
+def send_android_notification(title, message):
+    adb("shell", f"cmd notification post -S bigtext -t {shlex.quote(title)} "
+                 f"nothing_sync {shlex.quote(message)}", timeout=10)
+
+
+# ── Config ──────────────────────────────────────────────────────────────────
+_config_lock = threading.RLock()
+_config_cache = None
+_config_mtime = None
+
+
+def _read_config_file():
+    for path in (CONFIG_FILE, CONFIG_FILE + ".bak"):
         try:
-            with open(CONFIG_FILE, "r") as f:
-                return json.load(f)
-        except Exception as e:
-            print(f"[Config] Error loading config: {e}")
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+            print(f"[Config] {path} is not a JSON object; ignoring it")
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as e:
+            print(f"[Config] {os.path.basename(path)} is unreadable ({e}); trying the backup")
     return {}
 
-# Track last pulled file for AirDrop forwarding
-LAST_PULLED_FILE = None
 
+def load_config():
+    """Cached; re-read only when the file changes (it can be edited by hand)."""
+    global _config_cache, _config_mtime
+    with _config_lock:
+        try:
+            mtime = os.stat(CONFIG_FILE).st_mtime_ns
+        except OSError:
+            mtime = None
+        if _config_cache is None or mtime != _config_mtime:
+            _config_cache = _read_config_file()
+            _config_mtime = mtime
+        return dict(_config_cache)
+
+
+def save_config(config):
+    """Atomic write (temp file + fsync + rename) with the previous copy kept as
+    .bak: a crash mid-write used to truncate config.json and silently reset the
+    PIN and the saved ADB address."""
+    global _config_cache, _config_mtime
+    with _config_lock:
+        try:
+            tmp = CONFIG_FILE + ".tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(config, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            if os.path.exists(CONFIG_FILE):
+                shutil.copyfile(CONFIG_FILE, CONFIG_FILE + ".bak")
+                os.chmod(CONFIG_FILE + ".bak", 0o600)
+            os.replace(tmp, CONFIG_FILE)
+            _config_cache = dict(config)
+            _config_mtime = os.stat(CONFIG_FILE).st_mtime_ns
+        except OSError as e:
+            print(f"[Config] Error saving config: {e}")
+
+
+def update_config(**changes):
+    with _config_lock:
+        cfg = load_config()
+        cfg.update(changes)
+        save_config(cfg)
+        return cfg
+
+
+def generate_pin():
+    return f"{secrets.randbelow(10 ** 6):06d}"
+
+
+def get_pin():
+    """The pairing PIN. Installs that never set one get a random 6-digit PIN
+    (the old shared default "1234" let anyone on the Wi-Fi in)."""
+    with _config_lock:
+        pin = str(load_config().get("security_pin") or "").strip()
+        if not pin:
+            pin = generate_pin()
+            update_config(security_pin=pin)
+            print("[Security] Generated a new pairing PIN")
+        return pin
+
+
+def current_secret():
+    return proto.pin_secret(get_pin())
+
+
+def set_pin(new_pin):
+    update_config(security_pin=new_pin)
+    print("[Security] Pairing PIN changed")
+    # Sessions were authenticated with the old PIN: drop them so the phone
+    # re-pairs (automatically if it's on ADB).
+    with peer_sessions_lock:
+        sessions = list(peer_sessions.values())
+    for s in sessions:
+        s.close()
+    if adb_link_up:
+        threading.Thread(target=provision_pin_over_adb, daemon=True).start()
+
+
+# ── Bonjour discovery ───────────────────────────────────────────────────────
 def resolve_mdns_hostname(hostname):
     try:
-        if hostname.endswith('.'):
-            hostname = hostname[:-1]
-        return socket.gethostbyname(hostname)
-    except Exception as e:
-        print(f"[Bonjour] Failed to resolve hostname '{hostname}' via socket: {e}")
-        return hostname
+        return socket.gethostbyname(hostname.rstrip("."))
+    except OSError as e:
+        print(f"[Bonjour] Failed to resolve hostname '{hostname}': {e}")
+        return None
 
-# Bonjour Manager and P2P File Sharing Support
+
 class BonjourManager(NSObject):
     def init(self):
         self = objc.super(BonjourManager, self).init()
         if self:
-            self.discovered_devices = {}  # name -> (host, port)
+            self.discovered_devices = {}  # name -> (host, port, role)
             self.browser = None
             self.adb_browser = None
             self.service = None
@@ -355,17 +672,16 @@ class BonjourManager(NSObject):
         return self
 
     def start(self):
-        # 1. Advertise macOS Share service
+        # 1. Advertise this Mac. The phone looks for "Mac" in the name (older
+        #    apps) or role=mac in the TXT record.
         self.service = NSNetService.alloc().initWithDomain_type_name_port_(
-            "local.",
-            "_nothing-share._tcp.",
-            "Mac Nothing Share",
-            53317
-        )
+            "local.", "_nothing-share._tcp.", "Mac Nothing Share", LAN_PORT)
+        self.service.setTXTRecordData_(NSNetService.dataFromTXTRecordDictionary_(
+            {"role": b"mac", "proto": b"2", "name": MAC_NAME.encode("utf-8")[:60]}))
         self.service.setDelegate_(self)
         self.service.publish()
 
-        # 2. Browse for other devices
+        # 2. Browse for phones (and other Macs)
         self.browser = NSNetServiceBrowser.alloc().init()
         self.browser.setDelegate_(self)
         self.browser.searchForServicesOfType_inDomain_("_nothing-share._tcp.", "local.")
@@ -376,161 +692,266 @@ class BonjourManager(NSObject):
         self.adb_browser.searchForServicesOfType_inDomain_("_adb-tls-connect._tcp.", "local.")
         print("[Bonjour] Started advertising, browsing for nothing-share and adb-tls-connect...")
 
-    # NSNetServiceBrowser delegate methods
     def netServiceBrowser_didFindService_moreComing_(self, browser, service, more):
         print(f"[Bonjour] Found service: {service.name()} ({service.type()})")
         service.setDelegate_(self)
-        if not hasattr(self, "services_resolving") or self.services_resolving is None:
-            self.services_resolving = []
         self.services_resolving.append(service)
         service.resolveWithTimeout_(5.0)
 
     def netServiceBrowser_didRemoveService_moreComing_(self, browser, service, more):
         name = service.name()
         print(f"[Bonjour] Removed service: {name}")
-        if name in self.discovered_devices:
-            del self.discovered_devices[name]
-            if app_delegate:
-                app_delegate.update_menu()
+        if self.discovered_devices.pop(name, None) is not None and app_delegate:
+            app_delegate.update_menu()
 
-    # NSNetService delegate methods
     def netServiceDidResolveAddress_(self, service):
         host = service.hostName()
         port = service.port()
         stype = service.type()
         print(f"[Bonjour] Resolved {service.name()} ({stype}) to {host}:{port}")
-        
-        if hasattr(self, "services_resolving") and service in self.services_resolving:
-            try:
-                self.services_resolving.remove(service)
-            except:
-                pass
+        if service in self.services_resolving:
+            self.services_resolving.remove(service)
 
         if "_adb-tls-connect" in stype:
-            ip = resolve_mdns_hostname(host)
-            addr = f"{ip}:{port}"
-            print(f"[Bonjour ADB] Discovered Wireless Debugging at {addr}. Dynamic connect...")
-            threading.Thread(target=run_adb_connect_safe, args=(addr,), daemon=True).start()
-        elif self.service is not None and service.name() == self.service.name():
+            # Name resolution blocks, so it happens off the main thread. Only
+            # connect when we have no ADB link: other people's phones on the
+            # same network advertise this too.
+            if not adb_link_up and host:
+                threading.Thread(target=self._connect_adb, args=(host, port), daemon=True).start()
+            return
+        if self.service is not None and service.name() == self.service.name():
             return  # our own advertisement — don't list the Mac as a nearby phone
-        else:
-            self.discovered_devices[service.name()] = (host, port)
-            if app_delegate:
-                app_delegate.update_menu()
+        role = "mac" if "mac" in service.name().lower() else "phone"
+        try:
+            txt = NSNetService.dictionaryFromTXTRecordData_(service.TXTRecordData()) or {}
+            raw = txt.get("role")
+            if raw is not None:
+                role = bytes(raw).decode("utf-8", "replace") or role
+        except Exception:
+            pass
+        self.discovered_devices[service.name()] = (host, port, role)
+        if app_delegate:
+            app_delegate.update_menu()
+
+    @objc.python_method
+    def _connect_adb(self, host, port):
+        ip = resolve_mdns_hostname(host)
+        if ip:
+            print(f"[Bonjour ADB] Discovered Wireless Debugging at {ip}:{port}. Dynamic connect...")
+            run_adb_connect_safe(f"{ip}:{port}")
 
     def netService_didNotPublish_(self, service, errorDict):
         print(f"[Bonjour Error] Publishing failed: {errorDict}")
 
     def netService_didNotResolve_(self, service, errorDict):
         print(f"[Bonjour Error] Resolution failed for {service.name()}: {errorDict}")
-        if hasattr(self, "services_resolving") and service in self.services_resolving:
-            try:
-                self.services_resolving.remove(service)
-            except:
-                pass
+        if service in self.services_resolving:
+            self.services_resolving.remove(service)
+
+
+def bonjour_peers(role=None):
+    if not bonjour_manager:
+        return []
+    return [(name, host, port, r) for name, (host, port, r) in dict(bonjour_manager.discovered_devices).items()
+            if role is None or r == role]
 
 
 # ── Duplex LAN session ──────────────────────────────────────────────────────
 class PeerSession:
-    """Wraps one persistent phone<->Mac socket so the daemon can *push* messages
-    (clipboard, DND) back to the phone over the same connection the phone opened.
+    """One authenticated, encrypted phone<->Mac session.
 
-    Writes are serialized with a lock; reads happen on the connection's own
-    handler thread (handle_mac_incoming_connection)."""
+    send() never blocks: messages go through a per-session writer thread, so a
+    stalled phone can't freeze the clipboard watcher, the heartbeat or the
+    reader of another session."""
 
-    def __init__(self, conn, name):
-        self.conn = conn
-        self.name = name
-        self.write_lock = threading.Lock()
-        self.last_rx = time.time()
+    def __init__(self, channel, hello, addr):
+        self.channel = channel
+        self.addr = addr
+        self.name = clean_label(hello.get("name"), 40) or "Nothing Phone"
+        self.key = clean_label(hello.get("id"), 64) or self.name
+        self.app_version = clean_label(hello.get("app"), 20)
+        port = hello.get("filePort", LAN_PORT)
+        self.file_port = port if isinstance(port, int) and 0 < port < 65536 else LAN_PORT
+        self.clip_sync = bool(hello.get("clipSync", True))
+        # Through the ADB reverse tunnel the peer is 127.0.0.1, which is no use
+        # for opening a file transfer back to the phone.
+        self.via_adb = addr[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+        self.last_rx = time.monotonic()
         self.alive = True
+        self._queue = queue.Queue(maxsize=512)
+        threading.Thread(target=self._write_loop, daemon=True, name="session-writer").start()
 
-    def send(self, msg_dict):
-        """Send a framed JSON message (4-byte BE length prefix + UTF-8 JSON)."""
+    def send(self, msg):
         if not self.alive:
             return False
         try:
-            payload = json.dumps(msg_dict).encode('utf-8')
-            frame = struct.pack('!I', len(payload)) + payload  # one write per frame
-            with self.write_lock:
-                self.conn.sendall(frame)
+            self._queue.put_nowait(msg)
             return True
-        except Exception as e:
-            print(f"[Session] Send to {self.name} failed: {e}")
+        except queue.Full:
+            print(f"[Session] {self.name} isn't reading; dropping the session")
             self.close()
             return False
 
+    def _write_loop(self):
+        while self.alive:
+            msg = self._queue.get()
+            if msg is None:
+                break
+            try:
+                self.channel.send_json(msg)
+            except Exception as e:
+                if self.alive:
+                    print(f"[Session] Send to {self.name} failed: {e}")
+                self.close()
+                break
+
     def close(self):
+        if not self.alive:
+            return
         self.alive = False
-        # Shut the socket down so the reader thread blocked in recv() wakes up
-        # immediately instead of waiting out its 45s timeout.
         try:
-            self.conn.shutdown(socket.SHUT_RDWR)
-        except OSError:
+            self._queue.put_nowait(None)
+        except queue.Full:
             pass
+        self.channel.close()
         unregister_session(self)
 
 
 def register_session(session):
     with peer_sessions_lock:
-        previous = peer_sessions.get(session.name)
-        peer_sessions[session.name] = session
+        previous = peer_sessions.get(session.key)
+        peer_sessions[session.key] = session
     # The phone reconnected (Wi-Fi roam, app restart) before its old socket timed
-    # out — retire the stale one now rather than leaking it for a minute.
+    # out — retire the stale one now rather than leaking it.
     if previous is not None and previous is not session:
         previous.close()
-    print(f"[Session] Registered live session with {session.name}")
+    link = "ADB tunnel" if session.via_adb else f"Wi-Fi {session.addr[0]}"
+    print(f"[Session] {session.name} connected ({link}, app {session.app_version or '?'})")
+    if app_delegate:
+        app_delegate.device_model = session.name
+    session.send({"type": "hello", "name": MAC_NAME, "app": APP_VERSION, "adb": session_has_adb(session)})
     refresh_connection_state()
+    on_link_up()
 
 
 def unregister_session(session):
-    removed = False
     with peer_sessions_lock:
-        if peer_sessions.get(session.name) is session:
-            del peer_sessions[session.name]
-            removed = True
+        removed = peer_sessions.get(session.key) is session
+        if removed:
+            del peer_sessions[session.key]
     if removed:
         print(f"[Session] Closed session with {session.name}")
+        release_mouse_button()
         refresh_connection_state()
 
 
+def live_sessions():
+    with peer_sessions_lock:
+        return [s for s in peer_sessions.values() if s.alive]
+
+
 def has_live_session():
-    with peer_sessions_lock:
-        return bool(peer_sessions)
+    return bool(live_sessions())
 
 
-def push_to_phones(msg_dict):
-    """Push a message to every live phone session. Returns True if at least one
-    session received it."""
-    with peer_sessions_lock:
-        sessions = list(peer_sessions.values())
+def phone_link_up():
+    return adb_link_up or has_live_session()
+
+
+def adb_targets_session_phone():
+    """True unless the ADB device is known to be a different phone than the one
+    holding the Wi-Fi session."""
+    sessions = live_sessions()
+    if not sessions or not ADB_DEVICE_ID:
+        return True
+    return any(s.key == ADB_DEVICE_ID for s in sessions)
+
+
+def session_has_adb(session):
+    return adb_link_up and (not ADB_DEVICE_ID or session.key == ADB_DEVICE_ID)
+
+
+def links_description():
+    sessions = live_sessions()
+    parts = []
+    if any(not s.via_adb for s in sessions):
+        parts.append("Wi-Fi")
+    if adb_link_up or any(s.via_adb for s in sessions):
+        parts.append("ADB")
+    return " + ".join(parts)
+
+
+def push_to_phones(msg, clip=False):
+    """Queue a message on every live session (only those with clipboard sync
+    switched on, for clips). True if at least one session took it."""
     delivered = False
-    for s in sessions:
-        if s.send(msg_dict):
+    for s in live_sessions():
+        if clip and not s.clip_sync:
+            continue
+        if s.send(msg):
             delivered = True
     return delivered
 
 
+def broadcast_status():
+    for s in live_sessions():
+        s.send({"type": "status", "adb": session_has_adb(s)})
+
+
+def refresh_connection_state():
+    if app_delegate:
+        app_delegate.set_connected(phone_link_up())
+    if not phone_link_up():
+        focus.phone_state = None
+
+
+def on_link_up():
+    """A path to the phone just opened: deliver what queued up meanwhile."""
+    threading.Thread(target=_on_link_up_worker, daemon=True).start()
+
+
+def _on_link_up_worker():
+    time.sleep(1.0)  # let the phone finish its own hello first
+    clipsync.flush_pending()
+    outbox.kick()
+
+
 def heartbeat_loop():
     """Ping idle sessions and reap dead ones so a silently-dropped socket is
-    detected within ~HEARTBEAT_TIMEOUT instead of on next user action."""
+    detected within ~SESSION_TIMEOUT instead of on next user action."""
     while True:
         time.sleep(HEARTBEAT_INTERVAL)
-        with peer_sessions_lock:
-            sessions = list(peer_sessions.values())
-        now = time.time()
-        for s in sessions:
-            if now - s.last_rx > HEARTBEAT_TIMEOUT:
+        now = time.monotonic()
+        for s in live_sessions():
+            if now - s.last_rx > SESSION_TIMEOUT:
                 print(f"[Session] {s.name} timed out (no traffic)")
                 s.close()
             else:
                 s.send({"type": "ping"})
 
 
+# ── TCP server: authentication, sessions, incoming files ────────────────────
+auth_throttle = proto.AuthThrottle()
+_connection_slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+# One address can't take every slot (together with the handshake deadline this
+# keeps a misbehaving device on the Wi-Fi from locking the phone out).
+MAX_CONNECTIONS_PER_ADDRESS = 8
+_per_address = {}
+_per_address_lock = threading.Lock()
+
+
+def _release_address(ip):
+    with _per_address_lock:
+        count = _per_address.get(ip, 0) - 1
+        if count > 0:
+            _per_address[ip] = count
+        else:
+            _per_address.pop(ip, None)
+
+
 def mac_tcp_server_loop():
     # Keep retrying the bind: right after a relaunch the previous instance may
-    # still hold the port for a few seconds, and giving up here used to leave the
-    # app running with no LAN server at all.
+    # still hold the port for a few seconds.
     backoff = 1
     while True:
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -544,137 +965,148 @@ def mac_tcp_server_loop():
             print(f"[TCP Server] Bind failed ({e}); retrying in {backoff}s")
             time.sleep(backoff)
             backoff = min(backoff * 2, 30)
-    print(f"[TCP Server] Listening for peer transfers and commands on port {LAN_PORT}")
+    print(f"[TCP Server] Listening for sessions and transfers on port {LAN_PORT}")
 
     while True:
         try:
             conn, addr = server.accept()
-            threading.Thread(target=handle_mac_incoming_connection, args=(conn,), daemon=True).start()
-        except Exception:
+        except OSError:
             time.sleep(1)
+            continue
+        ip = addr[0]
+        with _per_address_lock:
+            if _per_address.get(ip, 0) >= MAX_CONNECTIONS_PER_ADDRESS:
+                proto.close_socket(conn)
+                continue
+            _per_address[ip] = _per_address.get(ip, 0) + 1
+        if not _connection_slots.acquire(blocking=False):
+            _release_address(ip)
+            proto.close_socket(conn)  # flood protection: bounded thread count
+            continue
+        threading.Thread(target=_serve_connection, args=(conn, addr), daemon=True).start()
 
 
-def handle_mac_incoming_connection(conn):
-    # A connection becomes a persistent duplex `session` once the phone sends a
-    # `hello`. Until then (and for one-shot file transfers) it behaves exactly as
-    # before, so older phones that never send `hello` keep working over ADB.
-    session = None
+def _serve_connection(conn, addr):
     try:
-        print(f"[TCP Server] Connection accepted: {conn.getpeername()}")
-        conn.settimeout(30.0)
-        # Set TCP_NODELAY to disable Nagle's algorithm — critical for low-latency
-        # mouse move and media commands (L6)
-        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        while True:
-            # Check for binary mouse_move protocol first (1-byte type marker)
-            # Binary protocol: 0x01 (1 byte) + dx (4 bytes float32 BE) + dy (4 bytes float32 BE) = 9 bytes
-            first_byte = conn.recv(1)
-            if not first_byte:
-                break
-
-            if session:
-                session.last_rx = time.time()
-
-            if first_byte == b'\x01':
-                # Binary mouse_move protocol (L3)
-                move_data = recv_exact(conn, 8)  # 2x float32
-                dx, dy = struct.unpack('!ff', move_data)
-                move_mouse(dx, dy)
-                continue
-            elif first_byte == b'\x02':
-                # Binary scroll protocol
-                scroll_data = recv_exact(conn, 8)
-                dx, dy = struct.unpack('!ff', scroll_data)
-                scroll_wheel(dx, dy)
-                continue
-
-            # Standard JSON protocol: first byte is part of 4-byte length prefix
-            remaining_len_bytes = recv_exact(conn, 3)
-            len_bytes = first_byte + remaining_len_bytes
-            meta_len = struct.unpack('!I', len_bytes)[0]
-            if meta_len > 100000:
-                break
-
-            # Use recv_exact for reliable reads (C1)
-            payload_bytes = recv_exact(conn, meta_len)
-
-            payload_str = payload_bytes.decode('utf-8')
-            data = json.loads(payload_str)
-
-            msg_type = data.get("type", "file")
-            if msg_type not in ("mouse_move", "ping", "pong"):
-                print(f"[TCP Server] Received command: {msg_type}")
-
-            if msg_type == "hello":
-                # Promote this connection to a persistent duplex session so the
-                # daemon can push clipboard/DND back over the same socket.
-                name = data.get("name", "Nothing Phone")
-                conn.settimeout(HEARTBEAT_TIMEOUT + 10)
-                session = PeerSession(conn, name)
-                register_session(session)
-                if app_delegate:
-                    app_delegate.device_model = name
-                session.send({"type": "hello", "name": "MacBook", "protoVersion": PROTO_VERSION})
-            elif msg_type == "clip":
-                apply_incoming_clip(data)
-            elif msg_type == "dnd":
-                is_dnd = bool(data.get("on", False))
-                status_text = "Enabled" if is_dnd else "Disabled"
-                print(f"[Phone] DND {status_text}")
-                send_mac_notification("Nothing Phone", f"Do Not Disturb {status_text}")
-            elif msg_type == "ping":
-                if session:
-                    session.send({"type": "pong"})
-            elif msg_type == "pong":
-                pass  # liveness already refreshed via last_rx above
-            elif msg_type == "file":
-                # Set dynamic timeout based on filesize (C5)
-                filesize = data.get("fileSize", 0)
-                dynamic_timeout = max(30.0, filesize / (1024 * 1024) * 5)  # 5s per MB, min 30s
-                conn.settimeout(dynamic_timeout)
-                handle_incoming_file_data(conn, data)
-                if session:
-                    conn.settimeout(HEARTBEAT_TIMEOUT + 10)  # restore session timeout
-                else:
-                    break  # standalone file transfer is one-shot
-            elif msg_type == "mouse_move":
-                # JSON fallback for backward compatibility
-                dx = data.get("dx", 0.0)
-                dy = data.get("dy", 0.0)
-                move_mouse(dx, dy)
-            elif msg_type == "mouse_click":
-                click_mouse()
-            elif msg_type == "mouse_down":
-                set_mouse_button(True)
-            elif msg_type == "mouse_up":
-                set_mouse_button(False)
-            elif msg_type == "mouse_right_click":
-                right_click_mouse()
-            elif msg_type == "scroll":
-                dx = data.get("dx", 0.0)
-                dy = data.get("dy", 0.0)
-                scroll_wheel(dx, dy)
-            elif msg_type == "media_key":
-                key = data.get("key")
-                simulate_media_key(key)
-            elif msg_type == "battery":
-                level = data.get("level", 50)
-                charging = data.get("charging", False)
-                if app_delegate:
-                    app_delegate.update_battery_level_charging(level, charging)
-    except ConnectionError as e:
-        print(f"[TCP Server] Connection closed: {e}")
-    except Exception as e:
-        print(f"[TCP Server] Error: {e}")
+        handle_mac_incoming_connection(conn, addr)
     finally:
-        if session:
-            session.close()
+        _connection_slots.release()
+        _release_address(addr[0])
+
+
+def handle_mac_incoming_connection(conn, addr):
+    ip = addr[0]
+    try:
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        conn.settimeout(proto.HANDSHAKE_TIMEOUT)
+        first = proto.recv_exact(conn, 4)
+        if first != proto.MAGIC:
+            # A pre-2.11 phone starts with a big-endian length (0x00…) or a
+            # binary trackpad byte; anything else is just noise on the port.
+            if first[0] in (0, 1, 2):
+                print(f"[TCP Server] Refused a pre-v2.11 AirShare app at {ip}")
+                notify_rate_limited(("legacy", ip), 3600, "Nothing AirShare",
+                                    "Your phone's AirShare app is out of date. Install v2.11 on the "
+                                    "phone to keep Wi-Fi sync working.")
+            return
         try:
-            conn.close()
-        except Exception:
-            pass
+            channel, purpose = proto.server_handshake(conn, current_secret(), first_bytes=first,
+                                                      busy=auth_throttle.is_locked(ip))
+        except proto.AuthError:
+            lock = auth_throttle.failure(ip)
+            print(f"[Security] Wrong PIN from {ip}" + (f"; locked out for {lock:.0f}s" if lock else ""))
+            notify_rate_limited(("auth", ip), 600, "Nothing AirShare",
+                                f"A device at {ip} tried to connect with the wrong PIN. If it's your "
+                                "phone, enter the PIN shown under PIN in the AirShare menu.")
+            return
+        except proto.BusyError:
+            return
+        auth_throttle.success(ip)
+        if purpose == proto.PURPOSE_SESSION:
+            run_session(channel, addr)
+        else:
+            receive_file_from_peer(channel, ip)
+    except (ConnectionError, OSError, proto.ProtocolError) as e:
+        print(f"[TCP Server] Connection from {ip} ended: {e}")
+    except Exception as e:
+        print(f"[TCP Server] Error handling {ip}: {e!r}")
+    finally:
+        proto.close_socket(conn)
 
 
+def run_session(channel, addr):
+    channel.sock.settimeout(SESSION_TIMEOUT)
+    for _ in range(64):  # tolerate a stray trackpad frame racing ahead of hello
+        ftype, body = channel.recv()
+        if ftype == proto.FRAME_JSON:
+            break
+    else:
+        raise proto.ProtocolError("session never sent hello")
+    hello = proto.parse_json(body)
+    if hello.get("type") != "hello":
+        raise proto.ProtocolError("session didn't start with hello")
+    session = PeerSession(channel, hello, addr)
+    register_session(session)
+    try:
+        while session.alive:
+            ftype, body = channel.recv()
+            session.last_rx = time.monotonic()
+            if ftype == proto.FRAME_MOVE and len(body) >= 8:
+                move_mouse(*struct.unpack("!ff", body[:8]))
+            elif ftype == proto.FRAME_SCROLL and len(body) >= 8:
+                scroll_wheel(*struct.unpack("!ff", body[:8]))
+            elif ftype == proto.FRAME_JSON:
+                try:
+                    msg = proto.parse_json(body)
+                except proto.ProtocolError as e:
+                    print(f"[Session] Skipping a malformed message: {e}")
+                    continue
+                handle_session_message(session, msg)
+    except (ConnectionError, OSError, proto.ProtocolError) as e:
+        if session.alive:
+            print(f"[Session] {session.name} disconnected: {e}")
+    finally:
+        session.close()
+
+
+def handle_session_message(session, msg):
+    mtype = msg.get("type")
+    if mtype == "ping":
+        session.send({"type": "pong"})
+    elif mtype == "pong":
+        pass  # liveness already refreshed via last_rx
+    elif mtype == "clip":
+        clipsync.receive_from_phone(msg, via="Wi-Fi" if not session.via_adb else "ADB tunnel", session=session)
+    elif mtype == "clip_ack":
+        clipsync.acked(str(msg.get("id", "")))
+    elif mtype == "battery":
+        level, charging = msg.get("level"), msg.get("charging", False)
+        if isinstance(level, int) and 0 <= level <= 100 and app_delegate:
+            app_delegate.update_battery_level_charging(level, bool(charging))
+    elif mtype == "dnd":
+        phone_dnd_changed(bool(msg.get("on", False)))
+    elif mtype == "prefs":
+        session.clip_sync = bool(msg.get("clipSync", session.clip_sync))
+        print(f"[Session] {session.name} clipboard sync {'on' if session.clip_sync else 'off'}")
+    elif mtype == "hello":
+        session.name = clean_label(msg.get("name"), 40) or session.name
+    elif mtype == "media_key":
+        simulate_media_key(str(msg.get("key")))
+    elif mtype == "mouse_click":
+        click_mouse()
+    elif mtype == "mouse_right_click":
+        right_click_mouse()
+    elif mtype == "mouse_down":
+        set_mouse_button(True)
+    elif mtype == "mouse_up":
+        set_mouse_button(False)
+    elif mtype == "mouse_move":  # JSON fallback
+        move_mouse(float(msg.get("dx", 0.0)), float(msg.get("dy", 0.0)))
+    elif mtype == "scroll":
+        scroll_wheel(float(msg.get("dx", 0.0)), float(msg.get("dy", 0.0)))
+
+
+# ── Files: naming, routing and atomic saving ────────────────────────────────
 def safe_filename(name, default="file.bin"):
     """Reduce a peer-supplied file name to a plain basename so it can't escape the
     destination folder ('../../.zshrc') or hide itself with a leading dot."""
@@ -697,180 +1129,853 @@ def unique_path(dest_dir, filename):
     return dest_path
 
 
-ACCEPT_PROMPT_SCRIPT = '''on run argv
-tell application "System Events"
-    activate
-    set r to display dialog (item 1 of argv) with title "Nothing AirShare" buttons {"Decline", "Accept"} default button "Accept" giving up after 100
-end tell
-if gave up of r then return "Decline"
-return button returned of r
-end run'''
+def destination_dir(filename):
+    """Same routing whichever way the file arrived (ADB or Wi-Fi used to differ)."""
+    ext = os.path.splitext(filename)[1].lower()
+    if ext in IMAGE_EXTENSIONS:
+        return PICTURES_DROP
+    if ext in DOCUMENT_EXTENSIONS:
+        return DOCUMENTS_DROP
+    return DROP_ZONE_MAC
 
 
-def handle_incoming_file_data(conn, metadata):
+def reserve_part_file(dest_dir):
+    """A hidden scratch file next to the destination so the final step is an
+    atomic same-directory rename (watchers ignore dot-files)."""
+    os.makedirs(dest_dir, exist_ok=True)
+    fd, path = tempfile.mkstemp(prefix=".airshare-", suffix=".part", dir=dest_dir)
+    os.close(fd)
+    return path
+
+
+_save_lock = threading.Lock()
+
+
+def finalize_received_file(part_path, filename, sender):
+    """Move a complete, verified part file into place and announce it."""
+    global LAST_RECEIVED_FILE
+    dest_dir = os.path.dirname(part_path)
+    with _save_lock:  # picking a free name and taking it must be one step
+        final_path = unique_path(dest_dir, filename)
+        ignore_drop_path(final_path)
+        os.replace(part_path, final_path)
+    print(f"[Files] Saved {os.path.basename(final_path)} to {dest_dir}")
+    threading.Thread(target=lambda: subprocess.run(["mdimport", final_path], capture_output=True, timeout=30),
+                     daemon=True).start()
+    LAST_RECEIVED_FILE = final_path
+    if app_delegate:
+        app_delegate.update_menu()
+    send_mac_notification("Nothing AirShare",
+                          f"Received {os.path.basename(final_path)} from {sender} "
+                          f"(in {os.path.basename(os.path.dirname(dest_dir)) if dest_dir != DROP_ZONE_MAC else 'NothingDrop'})")
+    return final_path
+
+
+# Files we wrote into a watched folder ourselves (received from the phone). The
+# drop-folder watcher skips these so they don't bounce straight back to the phone.
+_ignored_drop_paths = {}
+_ignored_drop_lock = threading.Lock()
+
+
+def ignore_drop_path(path, ttl=600):
+    now = time.time()
+    with _ignored_drop_lock:
+        for p_, expiry in list(_ignored_drop_paths.items()):
+            if expiry < now:
+                del _ignored_drop_paths[p_]
+        _ignored_drop_paths[os.path.realpath(path)] = now + ttl
+
+
+def is_ignored_drop_path(path):
+    with _ignored_drop_lock:
+        expiry = _ignored_drop_paths.get(os.path.realpath(path))
+    return expiry is not None and expiry > time.time()
+
+
+# ── Incoming Wi-Fi transfers (phone → Mac) ──────────────────────────────────
+class PromptHelper(NSObject):
+    """Native Accept/Decline dialog. The old one went through System Events,
+    which needs an Automation permission the bundled app never asks for — so
+    Wi-Fi transfers to the Mac could be declined without any dialog showing."""
+
+    def runAcceptPrompt_(self, ctx):
+        NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+        alert = NSAlert.alloc().init()
+        alert.setMessageText_(ctx["title"])
+        alert.setInformativeText_(ctx["text"])
+        alert.addButtonWithTitle_("Accept")
+        alert.addButtonWithTitle_("Decline")
+        timer = NSTimer.timerWithTimeInterval_target_selector_userInfo_repeats_(
+            ctx["timeout"], self, "promptTimedOut:", None, False)
+        NSRunLoop.currentRunLoop().addTimer_forMode_(timer, NSModalPanelRunLoopMode)
+        response = alert.runModal()
+        timer.invalidate()
+        # NSAlertFirstButtonReturn = 1000; abortModal (the timer) = NSModalResponseAbort
+        ctx["answer"] = "accept" if response == 1000 else "timeout" if response == -1001 else "decline"
+
+    def promptTimedOut_(self, timer):
+        NSApplication.sharedApplication().abortModal()
+
+
+prompt_helper = PromptHelper.alloc().init()
+_prompt_lock = threading.Lock()
+
+
+def ask_user_to_accept(sender, filename, size, timeout=100.0):
+    """"accept", "decline" or "timeout" (nobody answered)."""
+    ctx = {"title": "Incoming file",
+           "text": f"{sender} wants to send you:\n\n{filename}\n{format_size(size)}",
+           "timeout": timeout, "answer": "timeout"}
+    with _prompt_lock:  # one dialog at a time instead of stacking them
+        prompt_helper.performSelectorOnMainThread_withObject_waitUntilDone_("runAcceptPrompt:", ctx, True)
+    return ctx["answer"]
+
+
+def format_size(size):
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024.0
+
+
+def receive_file_from_peer(channel, ip):
+    channel.sock.settimeout(30)
+    offer = channel.recv_json()
+    size = offer.get("size")
+    if offer.get("type") != "offer" or not isinstance(size, int) or size < 0:
+        channel.send_json({"type": "decline", "reason": "invalid"})
+        return
+    filename = safe_filename(offer.get("name"))
+    sender = clean_label(offer.get("sender"), 64) or ip
+    dest_dir = destination_dir(filename)
+    os.makedirs(dest_dir, exist_ok=True)
+    if size > shutil.disk_usage(dest_dir).free - 200 * 1024 * 1024:
+        channel.send_json({"type": "decline", "reason": "storage"})
+        send_mac_notification("Nothing AirShare", f"Not enough space to receive {filename} from {sender}.")
+        return
+    print(f"[Files] {sender} offers {filename} ({size} bytes)")
+    answer = ask_user_to_accept(sender, filename, size)
+    if answer != "accept":
+        # "timeout" tells the phone to keep the file queued and offer it later;
+        # only a real Decline drops it.
+        channel.send_json({"type": "decline", "reason": "timeout" if answer == "timeout" else "user"})
+        print(f"[Files] Transfer {'not answered' if answer == 'timeout' else 'declined'}")
+        return
+    channel.send_json({"type": "accept"})
+    part = reserve_part_file(dest_dir)
     try:
-        sender = str(metadata.get("senderName", "Unknown Device"))[:64]
-        filename = safe_filename(metadata.get("fileName"))
-        filesize = int(metadata.get("fileSize", 0) or 0)
-        provided_pin = str(metadata.get("pin", ""))
-
-        config = load_config()
-        expected_pin = str(config.get("security_pin", "1234"))
-        if filesize < 0 or not hmac.compare_digest(provided_pin, expected_pin):
-            print("[P2P Receiver] Unauthorized transfer attempt (Invalid PIN)")
-            conn.sendall(bytes([0x02]))
-            return
-
-        print(f"[P2P Receiver] Incoming file request from {sender}: {filename} ({filesize} bytes)")
-
-        # 3. Prompt user via AppleScript (text goes in as argv, see NOTIFY_SCRIPT)
-        size_mb = filesize / 1024.0 / 1024.0
-        prompt = (f"Incoming file share from {sender}\n\nFile: {filename}\n"
-                  f"Size: {size_mb:.2f} MB\n\nDo you want to accept this file?")
+        with open(part, "wb") as f:
+            proto.receive_file_data(channel, size, f, io_timeout=60)
+            f.flush()
+            os.fsync(f.fileno())
+        final_path = finalize_received_file(part, filename, sender)
+    except Exception as e:
+        remove_quietly(part)
+        print(f"[Files] Receiving {filename} failed: {e}")
+        send_mac_notification("Nothing AirShare", f"Receiving {filename} from {sender} failed.")
         try:
-            proc = subprocess.run(["osascript", "-e", ACCEPT_PROMPT_SCRIPT, prompt],
-                                  capture_output=True, text=True, timeout=120)
-            accepted = proc.stdout.strip() == "Accept"
-        except subprocess.TimeoutExpired:
-            accepted = False
-
-        # 4. Respond with approval code
-        if accepted:
-            conn.sendall(bytes([0x01]))  # Accept
-            print("[P2P Receiver] User accepted the transfer. Receiving stream...")
-            send_mac_notification("Nothing AirShare", f"Receiving '{filename}' from {sender}...")
-
-            # 5. Receive into a hidden .part file and only reveal it once complete,
-            # so an interrupted transfer never leaves a truncated file behind.
-            dest_path = unique_path(DROP_ZONE_MAC, filename)
-            part_path = os.path.join(DROP_ZONE_MAC, f".{os.path.basename(dest_path)}.part")
-            received = 0
-            try:
-                with open(part_path, 'wb') as f:
-                    while received < filesize:
-                        to_read = min(262144, filesize - received)  # 256KB buffer (L5)
-                        chunk = conn.recv(to_read)
-                        if not chunk:
-                            break
-                        f.write(chunk)
-                        received += len(chunk)
-                if received != filesize:
-                    raise ConnectionError(f"stream ended after {received}/{filesize} bytes")
-                ignore_drop_path(dest_path)
-                os.replace(part_path, dest_path)
-            except Exception:
-                try:
-                    os.remove(part_path)
-                except OSError:
-                    pass
-                raise
-
-            print(f"[P2P Receiver] Successfully received: {dest_path}")
-
-            # Import to macOS Spotlight index and notify
-            subprocess.run(["mdimport", dest_path], capture_output=True, timeout=30)
-            send_mac_notification("Nothing AirShare Success", f"Received '{os.path.basename(dest_path)}' from {sender}")
-        else:
-            conn.sendall(bytes([0x02]))  # Decline
-            print("[P2P Receiver] User declined the transfer.")
-    except Exception as e:
-        print(f"[P2P Receiver Error] Connection failed: {e}")
-        send_mac_notification("Nothing AirShare Error", "File transfer from phone failed.")
+            channel.send_json({"type": "error", "reason": str(e)[:200]})
+        except OSError:
+            pass
+        return
+    channel.send_json({"type": "saved", "name": os.path.basename(final_path)})
 
 
-def mac_send_file_to_peer(file_path, device_name, host, port):
-    sock = None
+# ── Outgoing transfers (Mac → phone) ────────────────────────────────────────
+def lan_send_file(local_path, host, port, label):
+    """One authenticated transfer. Returns TransferResult; raises on network,
+    PIN or protocol errors so the caller can try the next route."""
+    size = os.path.getsize(local_path)
+    name = os.path.basename(local_path)
+    with socket.create_connection((host, port), timeout=6) as sock:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        channel = proto.client_handshake(sock, current_secret(), proto.PURPOSE_FILE)
+        send_mac_notification("Nothing AirShare", f"Waiting for {label} to accept {name}…")
+        with open(local_path, "rb") as f:
+            return proto.send_file(channel, f, name, size, MAC_NAME)
+
+
+def phone_lan_targets():
+    """Where the phone's file server can be reached: its live session's address
+    first (authenticated, so it's really our phone), then Bonjour."""
+    targets, seen = [], set()
+    for s in live_sessions():
+        if not s.via_adb and (s.addr[0], s.file_port) not in seen:
+            seen.add((s.addr[0], s.file_port))
+            targets.append((s.name, s.addr[0], s.file_port))
+    for name, host, port, _ in bonjour_peers(role="phone"):
+        ip = resolve_mdns_hostname(host) if host else None
+        if ip and (ip, port) not in seen:
+            seen.add((ip, port))
+            targets.append((name, ip, port))
+    return targets
+
+
+def push_file_over_adb(local_path):
+    """Silent push into the phone's Download/NothingDrop. Pushed under a hidden
+    temp name, size-checked, then renamed to a free name (it used to overwrite
+    a same-named file) and indexed so it shows up in Files/Photos."""
+    name = safe_filename(os.path.basename(local_path))
+    base, ext = os.path.splitext(name)
+    size = os.path.getsize(local_path)
+    tmp_remote = f"{DROP_ZONE_ANDROID}/.airshare-{uuid.uuid4().hex}.part"
+    adb("shell", f"mkdir -p {shlex.quote(DROP_ZONE_ANDROID)}")
+    res = adb("push", local_path, tmp_remote, timeout=120 + size / (1024 * 1024))
+    if res.returncode != 0:
+        print(f"[Sync] ADB push of {name} failed: {(res.stderr or res.stdout).strip()[:200]}")
+        adb("shell", f"rm -f {shlex.quote(tmp_remote)}")
+        return None
+    q = shlex.quote
+    script = (f"t={q(tmp_remote)}; s=$(stat -c %s \"$t\") || exit 3; [ \"$s\" = {size} ] || {{ rm -f \"$t\"; exit 4; }}; "
+              f"d={q(DROP_ZONE_ANDROID)}; f=\"$d\"/{q(name)}; i=1; "
+              f"while [ -e \"$f\" ]; do f=\"$d\"/{q(base)}-$i{q(ext) if ext else ''}; i=$((i+1)); done; "
+              f"mv \"$t\" \"$f\" && echo \"$f\"")
+    res = adb("shell", script)
+    final_remote = res.stdout.strip().splitlines()[-1] if res.returncode == 0 and res.stdout.strip() else ""
+    if not final_remote:
+        print(f"[Sync] ADB push of {name} couldn't be verified (exit {res.returncode})")
+        adb("shell", f"rm -f {shlex.quote(tmp_remote)}")
+        return None
+    adb("shell", f"am broadcast -n {AIRSHARE_RECEIVER} -a airshare.scan -f 32 --es path {shlex.quote(final_remote)}")
+    return final_remote
+
+
+class MacOutbox:
+    """Files that couldn't reach the phone; retried whenever a link comes up."""
+
+    MAX_ITEMS = 50
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.items = []
+        self.running = False
+
+    def add(self, path):
+        with self.lock:
+            if path not in self.items:
+                self.items = (self.items + [path])[-self.MAX_ITEMS:]
+
+    def __len__(self):
+        with self.lock:
+            return len(self.items)
+
+    def kick(self):
+        with self.lock:
+            if self.running or not self.items:
+                return
+            self.running = True
+            batch, self.items = self.items, []
+        try:
+            for path in batch:
+                if os.path.exists(path):
+                    send_file_to_phone(path, notify_title="Delivered")
+        finally:
+            with self.lock:
+                self.running = False
+
+
+outbox = MacOutbox()
+_sends_in_flight = set()
+_sends_lock = threading.Lock()
+
+
+def send_file_to_phone(local_path, notify_title="Received", queue_if_offline=True):
+    """Deliver a Mac file to the phone over whichever link works: a silent ADB
+    push, else an authenticated Wi-Fi transfer the phone accepts. If neither is
+    reachable the file waits in the outbox until the phone comes back."""
+    real = os.path.realpath(local_path)
+    with _sends_lock:
+        if real in _sends_in_flight:
+            return False
+        _sends_in_flight.add(real)
     try:
-        send_mac_notification("Nothing AirShare", f"Connecting to {device_name}...")
-        sock = socket.create_connection((host, port), timeout=10.0)
-        # The phone shows an Accept/Decline dialog; give the user time to answer.
-        sock.settimeout(130.0)
-
-        config = load_config()
-        # 1. Send metadata JSON
-        filename = os.path.basename(file_path)
-        filesize = os.path.getsize(file_path)
-        metadata = {
-            "senderName": "MacBook",
-            "fileName": filename,
-            "fileSize": filesize,
-            "pin": config.get("security_pin", "1234")
-        }
-        meta_str = json.dumps(metadata)
-        meta_bytes = meta_str.encode('utf-8')
-
-        sock.sendall(struct.pack('!I', len(meta_bytes)))
-        sock.sendall(meta_bytes)
-
-        send_mac_notification("Nothing AirShare", f"Waiting for {device_name} to accept...")
-
-        # 2. Wait for response byte
-        res = sock.recv(1)
-        if res and res[0] == 0x01:
-            send_mac_notification("Nothing AirShare", f"Sending '{filename}' to {device_name}...")
-            sock.settimeout(30.0)
-
-            # 3. Stream data (zero-copy from the page cache where supported)
-            with open(file_path, 'rb') as f:
-                sock.sendfile(f)
-
-            print(f"[P2P Sender] Sent {filename} to {device_name}")
-            send_mac_notification("Nothing AirShare Success", f"Sent '{filename}' to {device_name} successfully!")
-        else:
-            send_mac_notification("Nothing AirShare", f"{device_name} declined the transfer request.")
-
-    except Exception as e:
-        print(f"[P2P Sender Error] Transfer failed: {e}")
-        send_mac_notification("Nothing AirShare Error", f"Failed to send: {e}")
+        return _send_file_to_phone(local_path, notify_title, queue_if_offline)
     finally:
-        if sock:
-            sock.close()
+        with _sends_lock:
+            _sends_in_flight.discard(real)
 
-# Watcher for iOS AirDropped files in ~/Downloads
-class DownloadsAirDropHandler(FileSystemEventHandler):
+
+def _send_file_to_phone(local_path, notify_title, queue_if_offline):
+    filename = os.path.basename(local_path)
+    adb_first = adb_link_up and adb_targets_session_phone()
+    if adb_first and _push_over_adb_and_notify(local_path, notify_title):
+        return True
+    for label, host, port in phone_lan_targets():
+        try:
+            result = lan_send_file(local_path, host, port, label)
+        except proto.AuthError:
+            print(f"[Sync] {label} has a different PIN; can't send {filename} over Wi-Fi")
+            continue
+        except (OSError, proto.ProtocolError) as e:
+            print(f"[Sync] Wi-Fi send of {filename} to {label} failed: {e}")
+            continue
+        if result.ok:
+            print(f"[Sync] Sent {filename} to {label} over Wi-Fi")
+            send_mac_notification("Nothing AirShare", f"Sent {filename} to {label}.")
+            return True
+        if result.outcome == proto.TransferResult.DECLINED:
+            send_mac_notification("Nothing AirShare", f"{label} declined {filename}.")
+        else:
+            send_mac_notification("Nothing AirShare", f"{label} couldn't save {filename}: {result.detail}")
+        return False
+    if adb_link_up and not adb_first and _push_over_adb_and_notify(local_path, notify_title):
+        return True
+    if queue_if_offline:
+        outbox.add(local_path)
+        print(f"[Sync] Phone unreachable; queued {filename}")
+        send_mac_notification("Nothing AirShare", f"Phone not reachable — {filename} will be sent when it reconnects.")
+    else:
+        send_mac_notification("Nothing AirShare", f"Couldn't send {filename}: phone not reachable.")
+    return False
+
+
+def _push_over_adb_and_notify(local_path, notify_title):
+    filename = os.path.basename(local_path)
+    if not push_file_over_adb(local_path):
+        return False
+    print(f"[Sync] Pushed to phone over ADB: {filename}")
+    send_android_notification("Nothing Drop", f"{notify_title}: {filename}")
+    send_mac_notification("Nothing AirShare", f"Sent {filename} to your phone.")
+    return True
+
+
+def send_file_to_named_device(local_path, device_name):
+    """'Send File' next to a device under Nearby Devices."""
+    entry = bonjour_manager.discovered_devices.get(device_name) if bonjour_manager else None
+    if not entry:
+        send_mac_notification("Nothing AirShare", f"{device_name} is no longer nearby.")
+        return
+    host, port, _ = entry
+    ip = resolve_mdns_hostname(host) if host else None
+    filename = os.path.basename(local_path)
+    try:
+        result = lan_send_file(local_path, ip or host, port, device_name)
+    except proto.AuthError:
+        send_mac_notification("Nothing AirShare", f"{device_name} uses a different PIN.")
+        return
+    except proto.VersionError:
+        send_mac_notification("Nothing AirShare", f"{device_name} runs an older AirShare. Update it to v2.11.")
+        return
+    except (OSError, proto.ProtocolError) as e:
+        send_mac_notification("Nothing AirShare", f"Couldn't send {filename} to {device_name}: {e}")
+        return
+    if result.ok:
+        send_mac_notification("Nothing AirShare", f"Sent {filename} to {device_name}.")
+    elif result.outcome == proto.TransferResult.DECLINED:
+        send_mac_notification("Nothing AirShare", f"{device_name} declined {filename}.")
+    else:
+        send_mac_notification("Nothing AirShare", f"{device_name} couldn't save {filename}: {result.detail}")
+
+
+# ── Folder watchers: ~/NothingDrop → phone, AirDrop forwarding ─────────────
+def wait_until_file_settles(path, interval=1.0, timeout=900):
+    """Block until a file's size and mtime stop changing (still being copied or
+    AirDropped). Returns False if it disappears or never settles."""
+    deadline = time.time() + timeout
+    try:
+        last = (os.path.getsize(path), os.path.getmtime(path))
+        while time.time() < deadline:
+            time.sleep(interval)
+            now = (os.path.getsize(path), os.path.getmtime(path))
+            if now == last:
+                return True
+            last = now
+    except OSError:
+        return False
+    return False
+
+
+class _WatchedFolder(FileSystemEventHandler):
+    """Handles files created *or renamed into* a folder exactly once (apps that
+    save via temp file + rename used to be missed)."""
+
+    def __init__(self, folder):
+        super().__init__()
+        self.folder = os.path.realpath(folder)
+        self.in_flight = set()
+        self.lock = threading.Lock()
+
     def on_created(self, event):
         if not event.is_directory:
-            filepath = event.src_path
-            filename = os.path.basename(filepath)
-            if filename.startswith('.'):
+            self._consider(event.src_path)
+
+    def on_moved(self, event):
+        if not event.is_directory:
+            self._consider(event.dest_path)
+
+    def _consider(self, path):
+        real = os.path.realpath(path)
+        name = os.path.basename(real)
+        if (os.path.dirname(real) != self.folder or name.startswith(".")
+                or name.lower().endswith(TEMP_SUFFIXES) or is_ignored_drop_path(real)):
+            return
+        with self.lock:
+            if real in self.in_flight:
                 return
-            threading.Thread(target=self.process_maybe_airdrop, args=(filepath,), daemon=True).start()
+            self.in_flight.add(real)
+        threading.Thread(target=self._run, args=(real,), daemon=True).start()
 
-    def process_maybe_airdrop(self, filepath):
-        filename = os.path.basename(filepath)
-        # Give macOS a short moment to write extended attributes
-        time.sleep(0.5)
-        
-        if not self.is_airdrop_file(filepath):
-            return
-        if not (adb_link_up or find_phone_peer()):
-            print(f"[AirDrop Forwarder] Phone not reachable; leaving {filename} on the Mac")
-            return
-
-        print(f"[AirDrop Forwarder] Detected iOS AirDropped file: {filename}")
-        send_mac_notification("AirDrop Forwarder", f"Forwarding iOS AirDrop to Nothing Phone: {filename}")
-        
-        if wait_until_file_settles(filepath):
-            send_file_to_phone(filepath, notify_title="Received from iOS")
-
-    def is_airdrop_file(self, filepath):
+    def _run(self, path):
         try:
-            if not os.path.exists(filepath):
-                return False
+            self.handle(path)
+        except Exception as e:
+            print(f"[Watcher] {os.path.basename(path)}: {e}")
+        finally:
+            with self.lock:
+                self.in_flight.discard(path)
+
+    def handle(self, path):
+        raise NotImplementedError
+
+
+class MacDropHandler(_WatchedFolder):
+    def handle(self, path):
+        print(f"[Drop] New local file detected: {os.path.basename(path)}")
+        if wait_until_file_settles(path):
+            send_file_to_phone(path)
+
+
+class DownloadsAirDropHandler(_WatchedFolder):
+    def handle(self, path):
+        time.sleep(0.5)  # give macOS a moment to write the quarantine attribute
+        if not self.is_airdrop_file(path):
+            return
+        filename = os.path.basename(path)
+        print(f"[AirDrop Forwarder] Detected iOS AirDropped file: {filename}")
+        if not wait_until_file_settles(path):
+            return
+        send_mac_notification("AirDrop Forwarder", f"Forwarding {filename} to your phone")
+        send_file_to_phone(path, notify_title="Received from iOS")
+
+    @staticmethod
+    def is_airdrop_file(filepath):
+        try:
             # The quarantine agent for AirDropped files is "sharingd" on current
             # macOS (older releases wrote "AirDrop").
-            res = subprocess.run(["xattr", "-p", "com.apple.quarantine", filepath], capture_output=True, text=True, timeout=2)
-            agent = res.stdout.split(";")[2] if res.returncode == 0 and res.stdout.count(";") >= 2 else ""
-            return agent in ("sharingd", "AirDrop")
-        except Exception:
-            pass
+            res = subprocess.run(["xattr", "-p", "com.apple.quarantine", filepath],
+                                 capture_output=True, encoding="utf-8", errors="replace", timeout=3)
+            fields = res.stdout.strip().split(";")
+            return res.returncode == 0 and len(fields) >= 3 and fields[2] in ("sharingd", "AirDrop")
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+
+# ── Phone → Mac over ADB (the phone's ToMac queue) ──────────────────────────
+_pulls_in_flight = set()
+_pulls_lock = threading.Lock()
+
+
+def schedule_pull(remote_name, attempt=0):
+    if not remote_name or "/" in remote_name or remote_name.startswith("."):
+        return
+    with _pulls_lock:
+        if remote_name in _pulls_in_flight:
+            return  # already being pulled (the list is re-sent after reconnects)
+        _pulls_in_flight.add(remote_name)
+    threading.Thread(target=_pull_worker, args=(remote_name, attempt), daemon=True).start()
+
+
+def _pull_worker(remote_name, attempt):
+    try:
+        done = pull_file_from_android(remote_name)
+    except Exception as e:
+        print(f"[Drop] Error pulling {remote_name}: {e}")
+        done = None
+    finally:
+        with _pulls_lock:
+            _pulls_in_flight.discard(remote_name)
+    if done is None and attempt < 3 and adb_link_up:
+        threading.Timer(10.0 * (attempt + 1), schedule_pull, args=(remote_name, attempt + 1)).start()
+
+
+def pull_file_from_android(remote_name):
+    """True when stored (and removed from the phone), False if the file is gone,
+    None on a transient failure (retried). The phone's copy is only deleted
+    after ours is complete and safely in place — it used to be deleted first."""
+    remote_path = f"{ANDROID_TO_MAC}/{remote_name}"
+    filename = safe_filename(remote_name)
+    st = adb("shell", f"stat -c %s {shlex.quote(remote_path)}", timeout=10)
+    if st.returncode != 0:
+        if "No such file" in st.stdout + st.stderr:
+            return False
+        return None
+    try:
+        remote_size = int(st.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return None
+    part = reserve_part_file(destination_dir(filename))
+    try:
+        res = adb("pull", remote_path, part, timeout=120 + remote_size / (1024 * 1024))
+        if res.returncode != 0:
+            print(f"[Drop] Failed to pull {filename}: {(res.stderr or res.stdout).strip()[:200]}")
+            remove_quietly(part)
+            return None
+        if os.path.getsize(part) != remote_size:
+            print(f"[Drop] {filename} arrived incomplete ({os.path.getsize(part)}/{remote_size} bytes)")
+            remove_quietly(part)
+            return None
+        finalize_received_file(part, filename, "your phone")
+    except Exception:
+        remove_quietly(part)
+        raise
+    adb("shell", f"rm -f {shlex.quote(remote_path)}")
+    return True
+
+
+# ── Clipboard ───────────────────────────────────────────────────────────────
+class ClipboardHelper(NSObject):
+    """Pasteboard access happens on the main thread."""
+
+    def readClipboard_(self, context):
+        global LAST_CHANGE_COUNT
+        pb = NSPasteboard.generalPasteboard()
+        change_count = pb.changeCount()
+        if change_count == LAST_CHANGE_COUNT:
+            return
+        LAST_CHANGE_COUNT = change_count
+        types = set(pb.types() or [])
+        if types & CONCEALED_PASTEBOARD_TYPES:
+            context["item"] = {"type": "concealed"}
+            return
+        # Finder copies put the file *and* its icon on the pasteboard; don't
+        # send the icon as if it were an image.
+        if NSFilenamesPboardType in types:
+            context["item"] = {"type": "file"}
+            return
+        # Images are only encoded (main-thread work) when a phone can take them.
+        if phone_link_up() and pb.availableTypeFromArray_([NSPasteboardTypePNG, NSTIFFPboardType]):
+            png = None
+            try:
+                png = pb.dataForType_(NSPasteboardTypePNG)
+                if not png:
+                    image = NSImage.alloc().initWithPasteboard_(pb)
+                    if image:
+                        bitmap = NSBitmapImageRep.imageRepWithData_(image.TIFFRepresentation())
+                        png = bitmap.representationUsingType_properties_(NSPNGFileType, None)
+            except Exception as e:
+                print(f"[Clipboard] Could not read image: {e}")
+            if png:
+                context["item"] = {"type": "image", "data": bytes(png)}
+                return
+        content = pb.stringForType_(NSStringPboardType)
+        if content:
+            context["item"] = {"type": "text", "data": str(content)}
+
+    def writeClipboard_(self, context):
+        global LAST_CHANGE_COUNT
+        pb = NSPasteboard.generalPasteboard()
+        pb.clearContents()
+        if context["type"] == "text":
+            pb.setString_forType_(context["data"], NSStringPboardType)
+        elif context["type"] == "image":
+            png = NSData.dataWithBytes_length_(context["data"], len(context["data"]))
+            image = NSImage.alloc().initWithData_(png)
+            pb.declareTypes_owner_([NSPasteboardTypePNG, NSTIFFPboardType], None)
+            pb.setData_forType_(png, NSPasteboardTypePNG)
+            if image:
+                pb.setData_forType_(image.TIFFRepresentation(), NSTIFFPboardType)
+        if not context.get("as_local"):
+            # Our own write: mark it handled so the watcher doesn't send it back.
+            LAST_CHANGE_COUNT = pb.changeCount()
+
+
+clip_helper = ClipboardHelper.alloc().init()
+
+
+def get_mac_clipboard():
+    ctx = {}
+    clip_helper.performSelectorOnMainThread_withObject_waitUntilDone_("readClipboard:", ctx, True)
+    return ctx.get("item")
+
+
+def set_mac_clipboard(type_, data, as_local=False):
+    """as_local=True treats the write like a user copy (history restore), so the
+    watcher syncs it to the phone."""
+    ctx = {"type": type_, "data": data, "as_local": as_local}
+    clip_helper.performSelectorOnMainThread_withObject_waitUntilDone_("writeClipboard:", ctx, True)
+
+
+def get_current_mac_clipboard_text():
+    content = NSPasteboard.generalPasteboard().stringForType_(NSStringPboardType)
+    return str(content) if content else ""
+
+
+class ClipSync:
+    """Two-way clipboard sync over any mix of Wi-Fi session and ADB.
+
+    Echoes are dropped by content hash (what we sent in the last 30s), duplicates
+    by what we received in the last 10s (a clip can arrive over both links). A
+    copy stays pending until the phone confirms it (clip_ack / bridge ACK), so a
+    clip lost to a dying link is resent when the phone is back — unless the
+    phone has something newer by then (compared by age, not wall clocks)."""
+
+    ACK_TIMEOUT = 4.0  # no confirmation from ShellBridge by then: try the other link
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.current = None        # hash of what's on the Mac pasteboard
+        self.changed_at = 0.0      # monotonic time of the last Mac clipboard change
+        self.sent = proto.RecentValues(30)
+        self.received = proto.RecentValues(10)
+        self.pending = None        # (text, hash, changed_at) sent but not confirmed yet
+        self.too_large_noted = 0.0
+
+    def seed(self, item):
+        """What's already on the pasteboard when the app starts: remembered (so
+        it isn't mistaken for a new copy) and treated as old — never pushed over
+        a newer clip on the phone."""
+        if item.get("type") == "text":
+            digest = proto.text_digest(item["data"])
+        elif item.get("type") == "image":
+            digest = hashlib.sha256(item["data"]).hexdigest()
+        else:
+            digest = None
+        with self.lock:
+            self.current, self.changed_at = digest, 0.0
+
+    # Mac → phone
+    def on_local_change(self, item):
+        kind = item.get("type")
+        now = time.monotonic()
+        if kind == "concealed":
+            with self.lock:
+                self.current, self.changed_at, self.pending = None, now, None
+            print("[Clipboard] Skipped a password-manager copy (not synced)")
+            return
+        if kind == "text":
+            text = item["data"]
+            digest = proto.text_digest(text)
+        elif kind == "image":
+            digest = hashlib.sha256(item["data"]).hexdigest()
+        else:
+            return
+        with self.lock:
+            if digest == self.current:
+                return
+            self.current, self.changed_at = digest, now
+        if kind == "text":
+            if db:
+                db.add_item(text)
+            self._deliver_text(text, digest, now)
+        else:
+            self._deliver_image(item["data"], digest)
+
+    def force_send_current(self):
+        text = get_current_mac_clipboard_text()
+        if not text:
+            return None
+        digest = proto.text_digest(text)
+        with self.lock:
+            self.current = digest
+        return self._deliver_text(text, digest, time.monotonic())
+
+    def _deliver_text(self, text, digest, changed_at, age_ms=None, skip_bridge=False):
+        if len(text.encode("utf-8", "replace")) > proto.MAX_CLIP_TEXT_BYTES:
+            if time.monotonic() - self.too_large_noted > 600:
+                self.too_large_noted = time.monotonic()
+                send_mac_notification("Nothing Clipboard", "That copy is over 1 MB, so it wasn't sent to your phone.")
+            return False
+        self.sent.add(digest)
+        with self.lock:
+            if self.current == digest:
+                self.pending = (text, digest, changed_at)  # until the phone confirms it
+        msg = {"type": "clip", "format": "text", "data": text, "id": digest}
+        if age_ms is not None:
+            msg["age"] = int(age_ms)
+        bridge = adb_bridge
+        same_phone = adb_targets_session_phone()
+        via_bridge = False
+        if (not skip_bridge and adb_link_up and adb_phone_clip_sync and bridge
+                and bridge.kind == "helper" and bridge.ready):
+            # Prefer ShellBridge: a clip the shell itself set is read back
+            # without Android's "pasted from your clipboard" toast.
+            via_bridge = bridge.set_clip(text, digest, age_ms)
+        via_session = False
+        if not via_bridge or not same_phone:
+            # (A different device on ADB than in the session: give both.)
+            via_session = push_to_phones(msg, clip=True)
+        via_broadcast = False
+        if not via_bridge and not via_session and adb_link_up and adb_phone_clip_sync:
+            via_broadcast = push_text_over_adb(text)  # the broadcast's result confirms it
+            if via_broadcast:
+                self.acked(digest)
+        if via_bridge:
+            threading.Timer(self.ACK_TIMEOUT, self._bridge_watchdog, args=(digest,)).start()
+        sent = via_bridge or via_session or via_broadcast
+        if sent:
+            print(f"[Sync] Clipboard sent to phone ({len(text)} chars)")
+        return sent
+
+    def _bridge_watchdog(self, digest):
+        with self.lock:
+            pending = self.pending if self.pending and self.pending[1] == digest else None
+        if pending:
+            print("[Sync] ShellBridge didn't confirm the clipboard; using the other link")
+            self._deliver_text(pending[0], digest, pending[2], skip_bridge=True)
+
+    def acked(self, digest):
+        with self.lock:
+            if self.pending and self.pending[1] == digest:
+                self.pending = None
+
+    def bridge_failed(self, digest):
+        self._bridge_watchdog(digest)
+
+    def _deliver_image(self, png, digest):
+        if len(png) > proto.MAX_CLIP_IMAGE_BYTES:
+            print(f"[Sync] Clipboard image too large to sync ({len(png)} bytes)")
+            return False
+        self.sent.add(digest)
+        msg = {"type": "clip", "format": "image/png", "data": base64.b64encode(png).decode("ascii"), "id": digest}
+        if push_to_phones(msg, clip=True):
+            print(f"[Sync] Clipboard image sent to phone ({len(png)} bytes)")
+            return True
+        if adb_link_up and adb_phone_clip_sync:
+            return push_image_over_adb(png)
         return False
+
+    def flush_pending(self):
+        with self.lock:
+            pending = self.pending
+        if not pending:
+            return
+        text, digest, changed_at = pending
+        age = time.monotonic() - changed_at
+        if age > PENDING_CLIP_MAX_AGE or digest != self.current:
+            with self.lock:
+                self.pending = None
+            return
+        print("[Sync] Re-sending a clipboard change the phone hasn't confirmed")
+        self._deliver_text(text, digest, changed_at, age_ms=age * 1000)
+
+    # phone → Mac
+    def receive_from_phone(self, msg, via, session=None):
+        fmt = msg.get("format", "text")
+        data = msg.get("data")
+        if not isinstance(data, str) or not data:
+            return
+        if fmt == "text":
+            payload = data
+            if len(payload.encode("utf-8", "replace")) > proto.MAX_CLIP_TEXT_BYTES:
+                return
+            digest = proto.text_digest(payload)
+        elif fmt == "image/png":
+            try:
+                payload = base64.b64decode(data, validate=True)
+            except ValueError:
+                return
+            if len(payload) > proto.MAX_CLIP_IMAGE_BYTES:
+                return
+            digest = hashlib.sha256(payload).hexdigest()
+        else:
+            return
+        if session is not None:
+            # Confirm receipt even if we ignore it below: either way the phone
+            # can stop holding it for a resend.
+            session.send({"type": "clip_ack", "id": str(msg.get("id") or digest)[:64]})
+        age = msg.get("age")
+        age = age / 1000.0 if isinstance(age, (int, float)) and age >= 0 else None
+        now = time.monotonic()
+        with self.lock:
+            if digest in self.sent or digest in self.received or digest == self.current:
+                return  # echo of what we sent, or a duplicate via the other link
+            if age is not None:
+                if age > PENDING_CLIP_MAX_AGE or now - age <= self.changed_at:
+                    print("[Sync] Ignored an older phone clipboard (the Mac's is newer)")
+                    return
+            self.received.add(digest)
+            self.current = digest
+            self.changed_at = now - (age or 0.0)
+            self.pending = None
+        if fmt == "text":
+            set_mac_clipboard("text", payload)
+            print(f"[Phone] Clipboard changed via {via} ({len(payload)} chars)")
+            if db:
+                db.add_item(payload)
+            preview = payload.strip().replace("\n", " ")
+            send_mac_notification("Nothing Clipboard", f"Copied from phone: {preview[:40]}")
+        else:
+            set_mac_clipboard("image", payload)
+            print(f"[Phone] Clipboard image via {via} ({len(payload)} bytes)")
+            send_mac_notification("Nothing Clipboard", "Image copied from phone")
+
+
+clipsync = ClipSync()
+
+# Without ShellBridge (an older phone app) Mac → phone text goes through an
+# `am broadcast`, which has to fit on a command line — bigger text is handed
+# over as a file instead.
+ADB_BROADCAST_TEXT_LIMIT = 64 * 1024
+
+
+def push_text_over_adb(text):
+    if len(text.encode("utf-8", "replace")) <= ADB_BROADCAST_TEXT_LIMIT:
+        res = adb("shell", f"am broadcast -n {shlex.quote(AIRSHARE_RECEIVER)} -a clipper.set -f 32 "
+                           f"-e text {shlex.quote(text)}", timeout=10)
+        # The v2.10 app answers clipper.set with result=0 + "copied into clipboard".
+        ok = res.returncode == 0 and (RECEIVER_OK in res.stdout or "copied into clipboard" in res.stdout)
+    else:
+        ok = _push_payload_file(text.encode("utf-8", "replace"), "txt", "airshare.clip_file")
+    if not ok:
+        print("[Sync Warning] Couldn't set the phone clipboard over ADB")
+    return ok
+
+
+def push_image_over_adb(png):
+    if _push_payload_file(png, "png", "airshare.clip_image"):
+        print(f"[Sync] Clipboard image sent to phone over ADB ({len(png)} bytes)")
+        return True
+    return False
+
+
+def _push_payload_file(data, ext, action):
+    fd, local = tempfile.mkstemp(prefix="clip-", suffix=f".{ext}", dir=TEMP_DIR)
+    remote = f"{ANDROID_INBOX}/clip-{uuid.uuid4().hex}.{ext}"
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        if adb("push", local, remote, timeout=60).returncode != 0:
+            return False
+        res = adb("shell", f"am broadcast -n {AIRSHARE_RECEIVER} -a {action} -f 32 --es path {shlex.quote(remote)}",
+                  timeout=10)
+        if res.returncode == 0 and RECEIVER_OK in res.stdout:
+            return True
+        adb("shell", f"rm -f {shlex.quote(remote)}")
+        return False
+    finally:
+        remove_quietly(local)
+
+
+def mac_clipboard_watcher():
+    # changeCount is polled here; we only hop to the main thread to read the
+    # contents when it actually changed.
+    print("[Watcher] Started macOS Clipboard monitor")
+    pb = NSPasteboard.generalPasteboard()
+    seeded = False
+    while True:
+        try:
+            with objc.autorelease_pool():
+                if pb.changeCount() != LAST_CHANGE_COUNT:
+                    item = get_mac_clipboard()
+                    if not seeded:
+                        # Whatever was copied before the app started is old news:
+                        # pushing it would overwrite a newer clip on the phone.
+                        if item:
+                            clipsync.seed(item)
+                        seeded = True
+                    elif item:
+                        clipsync.on_local_change(item)
+        except Exception as e:
+            print(f"[Watcher] Error: {e}")
+            time.sleep(1)
+        time.sleep(0.25)
 
 
 # SQLite Clipboard History helper
 class ClipboardHistoryDB:
-    """One shared connection (was: a new one per call) plus an in-memory copy of
-    the newest rows, so the popover's 2s refresh never touches the disk."""
+    """One shared connection plus an in-memory copy of the newest rows, so the
+    popover's 2s refresh never touches the disk. A corrupted database is moved
+    aside and replaced instead of disabling history for good."""
     CACHE_SIZE = 10
     KEEP = 50
 
@@ -881,31 +1986,45 @@ class ClipboardHistoryDB:
         self.recent = []
         self.init_db()
 
+    def _open(self):
+        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+            conn.close()
+            raise sqlite3.DatabaseError("quick_check failed")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                content TEXT NOT NULL,
+                timestamp REAL NOT NULL
+            )
+        """)
+        conn.commit()
+        return conn
+
     def init_db(self):
         try:
-            self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
-            self.conn.execute("""
-                CREATE TABLE IF NOT EXISTS history (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    content TEXT NOT NULL,
-                    timestamp REAL NOT NULL
-                )
-            """)
-            self.conn.commit()
+            try:
+                self.conn = self._open()
+            except sqlite3.DatabaseError as e:
+                print(f"[DB] History database unusable ({e}); starting a fresh one")
+                os.replace(self.db_path, self.db_path + ".corrupt")
+                self.conn = self._open()
+            os.chmod(self.db_path, 0o600)
             rows = self.conn.execute("SELECT content FROM history ORDER BY id DESC LIMIT ?", (self.CACHE_SIZE,))
             self.recent = [row[0] for row in rows]
         except Exception as e:
+            self.conn = None
             print(f"[DB Error] Init failed: {e}")
 
     def add_item(self, content):
-        if not content or len(content.strip()) == 0:
-            return
-        if len(content) > 10000:  # Skip storing extremely long text/data
+        if not content or not content.strip() or len(content) > 10000:
             return
         with self.lock:
             if self.recent and self.recent[0] == content:
                 return
-            self.recent = [content] + self.recent[:self.CACHE_SIZE - 1]
+            self.recent = [content] + [c for c in self.recent if c != content][:self.CACHE_SIZE - 1]
+            if self.conn is None:
+                return
             try:
                 with self.conn:  # one transaction
                     self.conn.execute("INSERT INTO history (content, timestamp) VALUES (?, ?)", (content, time.time()))
@@ -918,381 +2037,84 @@ class ClipboardHistoryDB:
         with self.lock:
             return list(self.recent)
 
-# Notification Helpers
-# Untrusted text (clipboard contents, peer-supplied file names) is passed to
-# osascript as argv, never spliced into the script source — quote-escaping alone
-# can be bypassed with a backslash and turned into `do shell script`.
-NOTIFY_SCRIPT = 'on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run'
 
-# Launching osascript takes 100-300ms. Notifications are queued to one worker
-# instead of blocking the caller — which was often the LAN session reader, so
-# every clipboard notification also stalled trackpad input behind it.
-_notify_queue = queue.Queue(maxsize=32)
-
-def _post_notification(title, message):
-    try:
-        subprocess.run(["osascript", "-e", NOTIFY_SCRIPT, title, message],
-                       capture_output=True, timeout=10)
-    except Exception as e:
-        print(f"[Notification] Failed to send macOS notification: {e}")
-
-def _notification_worker():
-    while True:
-        _post_notification(*_notify_queue.get())
-
-threading.Thread(target=_notification_worker, daemon=True, name="notifications").start()
-
-def send_mac_notification(title, message, wait=False):
-    if wait:
-        _post_notification(str(title), str(message))
-        return
-    try:
-        _notify_queue.put_nowait((str(title), str(message)))
-    except queue.Full:
-        pass  # a burst is already queued; dropping one beats blocking the caller
-
-def send_android_notification(title, message):
-    try:
-        adb("shell", f"cmd notification post -S bigtext -t {shlex.quote(title)} "
-                     f"nothing_sync {shlex.quote(message)}", timeout=10)
-    except Exception as e:
-        print(f"[Notification] Failed to send Android notification: {e}")
-
-# Files we wrote into a watched folder ourselves (received from the phone). The
-# drop-folder watcher skips these so they don't bounce straight back to the phone.
-_ignored_drop_paths = {}
-_ignored_drop_lock = threading.Lock()
-
-def ignore_drop_path(path, ttl=60):
-    now = time.time()
-    with _ignored_drop_lock:
-        for p, expiry in list(_ignored_drop_paths.items()):
-            if expiry < now:
-                del _ignored_drop_paths[p]
-        _ignored_drop_paths[os.path.realpath(path)] = now + ttl
-
-def is_ignored_drop_path(path):
-    with _ignored_drop_lock:
-        expiry = _ignored_drop_paths.get(os.path.realpath(path))
-    return expiry is not None and expiry > time.time()
-
-# Smart File Routing and Spotlight Import
-def pull_file_from_android(remote_name):
-    remote_path = f"/sdcard/Android/data/com.nothing.airshare/files/ToMac/{remote_name}"
-    filename = safe_filename(remote_name)
-    temp_local_path = os.path.join(TEMP_DIR, filename)
-
-    try:
-        # Pull file to temp folder first to avoid half-written files
-        res = adb("pull", remote_path, temp_local_path, timeout=600)
-        if res.returncode != 0:
-            print(f"[Drop] Failed to pull {filename}: {res.stderr.strip()}")
-            return
-
-        # Delete from Android (quoted: the name was chosen on the phone)
-        adb("shell", f"rm -f {shlex.quote(remote_path)}")
-        
-        # Smart routing based on file extension
-        ext = os.path.splitext(filename)[1].lower()
-        
-        pictures_dir = os.path.expanduser("~/Pictures/NothingDrop")
-        documents_dir = os.path.expanduser("~/Documents/NothingDrop")
-        downloads_dir = os.path.expanduser("~/NothingDrop") # fallback
-        
-        if ext in ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.heic']:
-            dest_dir = pictures_dir
-        elif ext in ['.pdf', '.docx', '.doc', '.xlsx', '.xls', '.pptx', '.ppt', '.txt', '.csv']:
-            dest_dir = documents_dir
-        else:
-            dest_dir = downloads_dir
-            
-        os.makedirs(dest_dir, exist_ok=True)
-        # Prevent file overwrite by appending suffix
-        final_path = unique_path(dest_dir, filename)
-        ignore_drop_path(final_path)
-        shutil.move(temp_local_path, final_path)
-        print(f"[Drop] Pulled and routed {filename} to {final_path}")
-        
-        # Import to macOS Spotlight index
-        subprocess.run(["mdimport", final_path], capture_output=True, timeout=30)
-
-        # Track last pulled file for AirDrop
-        global LAST_PULLED_FILE
-        LAST_PULLED_FILE = final_path
-        if app_delegate:
-            app_delegate.update_menu()
-        
-        # macOS Notification
-        send_mac_notification("Nothing Drop", f"Received {filename} (Saved in {os.path.basename(dest_dir)})")
-        
-    except Exception as e:
-        print(f"[Drop] Error during file pull: {e}")
-        if os.path.exists(temp_local_path):
-            try:
-                os.remove(temp_local_path)
-            except:
-                pass
-
-def wait_until_file_settles(path, interval=0.5, timeout=900):
-    """Block until a file stops growing (still being copied or AirDropped).
-    Returns False if it disappears or never settles."""
-    deadline = time.time() + timeout
-    try:
-        last = os.path.getsize(path)
-        while time.time() < deadline:
-            time.sleep(interval)
-            size = os.path.getsize(path)
-            if size == last:
-                return True
-            last = size
-    except OSError:
-        return False
-    return False
+# ── Focus / Do Not Disturb ──────────────────────────────────────────────────
+class FocusState:
+    def __init__(self):
+        self.mac = None          # last Focus state seen on the Mac (None = not read yet)
+        self.pushed = (None, 0.0)  # (state, time) we last pushed to the phone
+        self.phone_state = None  # last DND state the phone reported
 
 
-def push_file_over_adb(local_path):
-    filename = os.path.basename(local_path)
-    adb("shell", f"mkdir -p {DROP_ZONE_ANDROID}")
-    res = adb("push", local_path, f"{DROP_ZONE_ANDROID}/{filename}", timeout=900)
-    if res.returncode != 0:
-        print(f"[Sync] ADB push of {filename} failed: {res.stderr.strip()}")
-        return False
-    return True
+focus = FocusState()
 
 
-def find_phone_peer():
-    """A phone advertising _nothing-share._tcp over Bonjour, for LAN transfers.
-    Other Macs running AirShare advertise the same type as "Mac Nothing Share"."""
-    if not bonjour_manager:
-        return None
-    for name, (host, port) in dict(bonjour_manager.discovered_devices).items():
-        if "mac" not in name.lower():
-            return name, host, port
-    return None
-
-
-def send_file_to_phone(local_path, notify_title="Received", confirm_on_mac=False):
-    """Deliver a Mac file to the phone over whichever link is up: a silent ADB
-    push into Download/NothingDrop, or a LAN transfer the phone has to accept.
-    Previously only ADB was tried, so LAN-only setups couldn't send at all."""
-    filename = os.path.basename(local_path)
-    if adb_link_up and push_file_over_adb(local_path):
-        print(f"[Sync] Pushed to Phone over ADB: {filename}")
-        send_android_notification("Nothing Drop", f"{notify_title}: {filename}")
-        if confirm_on_mac:
-            send_mac_notification("Nothing AirShare", f"Successfully sent {filename} to phone.")
-        return True
-    peer = find_phone_peer()
-    if peer:
-        name, host, port = peer
-        mac_send_file_to_peer(local_path, name, host, port)
-        return True
-    print(f"[Sync] No phone link available for {filename}")
-    send_mac_notification("Nothing AirShare", f"Couldn't send {filename}: phone not connected.")
-    return False
-
-
-# File Drop Handler (Mac -> Android)
-class MacDropHandler(FileSystemEventHandler):
-    def on_created(self, event):
-        if not event.is_directory:
-            filename = os.path.basename(event.src_path)
-            if filename.startswith('.') or is_ignored_drop_path(event.src_path):
-                return
-            print(f"[Drop] New local file detected: {filename}")
-            threading.Thread(target=self.push_to_android, args=(event.src_path,), daemon=True).start()
-
-    def push_to_android(self, local_path):
-        # Let file writing finish on Mac
-        if wait_until_file_settles(local_path):
-            send_file_to_phone(local_path)
-
-# Mac Pasteboard Interfacing
-class ClipboardHelper(NSObject):
-    def readClipboard_(self, context):
-        pb = NSPasteboard.generalPasteboard()
-        change_count = pb.changeCount()
-        
-        global LAST_CHANGE_COUNT
-        if change_count == LAST_CHANGE_COUNT:
-            context['result'] = (None, change_count)
-            return
-        
-        LAST_CHANGE_COUNT = change_count
-        context['result'] = (None, change_count)
-
-        # 1. Check for Files
-        if pb.availableTypeFromArray_([NSFilenamesPboardType]):
-            files = pb.propertyListForType_(NSFilenamesPboardType)
-            if files:
-                context['result'] = ({"type": "file", "data": files[0]}, change_count)
-                return
-
-        # 2. Check for Images. Only the ADB path can deliver them, so skip the
-        # (main-thread) PNG encode entirely when it's down and fall back to text.
-        if adb_link_up and pb.availableTypeFromArray_([NSTIFFPboardType, NSPasteboardTypePNG]):
-            try:
-                # NSPasteboardTypePNG is the pasteboard type; NSPNGFileType is a
-                # bitmap format enum and made dataForType_ raise on every copy.
-                image_data = pb.dataForType_(NSPasteboardTypePNG)
-                if not image_data:
-                    image = NSImage.alloc().initWithPasteboard_(pb)
-                    if image:
-                        tiff_data = image.TIFFRepresentation()
-                        bitmap = NSBitmapImageRep.imageRepWithData_(tiff_data)
-                        image_data = bitmap.representationUsingType_properties_(NSPNGFileType, None)
-            except Exception as e:
-                print(f"[Clipboard] Could not read image: {e}")
-                image_data = None
-
-            if image_data:
-                temp_path = os.path.join(TEMP_DIR, f"clip_img_{change_count}.png")
-                image_data.writeToFile_atomically_(temp_path, True)
-                context['result'] = ({"type": "image", "data": temp_path}, change_count)
-                return
-
-        # 3. Check for Text
-        content = pb.stringForType_(NSStringPboardType)
-        if content:
-            context['result'] = ({"type": "text", "data": content}, change_count)
-            return
-            
-        context['result'] = (None, change_count)
-
-    def writeClipboard_(self, context):
-        type_ = context.get('type')
-        data = context.get('data')
-        pb = NSPasteboard.generalPasteboard()
-        pb.clearContents()
-        if type_ == "text":
-            pb.setString_forType_(data, NSStringPboardType)
-        elif type_ == "image":
-            image = NSImage.alloc().initByReferencingFile_(data)
-            if image:
-                pb.writeObjects_([image])
-
-clip_helper = ClipboardHelper.alloc().init()
-
-def get_mac_clipboard():
-    ctx = {}
-    clip_helper.performSelectorOnMainThread_withObject_waitUntilDone_(
-        "readClipboard:", ctx, True
-    )
-    return ctx.get('result', (None, LAST_CHANGE_COUNT))
-
-def set_mac_clipboard(type, data):
-    ctx = {'type': type, 'data': data}
-    clip_helper.performSelectorOnMainThread_withObject_waitUntilDone_(
-        "writeClipboard:", ctx, True
-    )
-
-def apply_incoming_clip(data):
-    """Apply a `clip` message pushed from the phone to the Mac pasteboard, with
-    echo-suppression via CURRENT_CLIPBOARD_CONTENT so the value can't ping-pong."""
-    global CURRENT_CLIPBOARD_CONTENT
-    if data.get("format", "text") != "text":
-        return  # image clips arrive over the file channel
-    text = data.get("data", "")
-    if not text:
-        return
-    with sync_state_lock:
-        if text == CURRENT_CLIPBOARD_CONTENT:
-            return
-        CURRENT_CLIPBOARD_CONTENT = text
-        set_mac_clipboard("text", text)
-    # Disk and notification work happens outside the lock so the clipboard
-    # watcher and the other transport aren't held up behind it.
-    print(f"[Phone] Clipboard changed ({len(text)} chars)")
-    if db:
-        db.add_item(text)
-    send_mac_notification("Nothing Clipboard", f"Copied: {text[:30]}")
-
-def detect_helper_package():
-    global HELPER_PACKAGE, HELPER_RECEIVER
-    try:
-        res = adb("shell", "pm list packages", timeout=10)
-        if res.returncode == 0:
-            if "com.nothing.airshare" in res.stdout:
-                HELPER_PACKAGE = "com.nothing.airshare"
-                HELPER_RECEIVER = "com.nothing.airshare/.ClipboardReceiver"
-                print("[ADB] Custom Nothing AirShare Android app detected for clipboard sync!")
-            elif "com.potatodigua.clipboardhelper" in res.stdout:
-                HELPER_PACKAGE = "com.potatodigua.clipboardhelper"
-                HELPER_RECEIVER = "com.potatodigua.clipboardhelper/.ClipperReceiver"
-                print("[ADB] Third-party ClipboardHelper detected for clipboard sync!")
-            else:
-                HELPER_PACKAGE = "com.nothing.airshare"
-                HELPER_RECEIVER = "com.nothing.airshare/.ClipboardReceiver"
-                print("[ADB Warning] No clipboard helper app detected on phone. Sync will be disabled.")
-    except Exception as e:
-        print(f"[ADB Warning] Failed to detect helper app: {e}")
-
-# Push to Android Clipboard
-def push_to_android_clipboard(item):
-    try:
-        if item["type"] == "text":
-            quoted_text = shlex.quote(item["data"])
-            
-            # 1. Update system clipboard directly using privileged adb shell cmd clipboard (always works)
-            adb("shell", f"cmd clipboard set-text {quoted_text}")
-            
-            # 2. Also send broadcast to helper app so it can show Toast and update UI
-            res = adb("shell", f"am broadcast -n {shlex.quote(HELPER_RECEIVER)} -a clipper.set -f 32 -e text {quoted_text}")
-            if res.returncode == 0:
-                print(f"[Sync] Text pushed to Phone ({len(item['data'])} chars)")
-            else:
-                print(f"[Sync Warning] Failed to push clipboard: {res.stderr.strip() or res.stdout.strip()}")
-        elif item["type"] == "image":
-            remote_path = f"{DROP_ZONE_ANDROID}/clipboard_image.png"
-            if adb("push", item["data"], remote_path, timeout=120).returncode != 0:
-                print("[Sync Warning] Failed to push clipboard image over ADB")
-                return
-            print(f"[Sync] Image pushed to Phone: {os.path.basename(item['data'])}")
-            send_android_notification("Nothing Sync", "Clipboard image received")
-    except Exception as e:
-        print(f"[Error] Android Push Failed: {e}")
-
-def sync_clipboard_to_phone(item):
-    """Push a Mac clipboard change to the phone. Prefers the live LAN session
-    (instant, no ADB); falls back to the ADB path when no session is active."""
-    if item["type"] == "text":
-        if push_to_phones({"type": "clip", "format": "text", "data": item["data"]}):
-            print(f"[Sync] Text pushed to phone over session ({len(item['data'])} chars)")
-            return
-    # No live session (or image payload) — fall back to ADB.
-    try:
-        push_to_android_clipboard(item)
-    finally:
-        if item["type"] == "image":
-            remove_quietly(item["data"])  # temp PNG; one per image copy otherwise piles up
-
-# Native macOS Focus Check
 def get_macos_focus_state():
+    """True/False, or None if it couldn't be read. The Focus menu-bar item is
+    visible exactly while a Focus is on (unless pinned to always show)."""
     try:
-        res = subprocess.run(
-            ["defaults", "read", "com.apple.controlcenter", "NSStatusItem Visible FocusModes"],
-            capture_output=True, text=True, timeout=5
-        )
+        res = subprocess.run(["defaults", "read", "com.apple.controlcenter", "NSStatusItem Visible FocusModes"],
+                             capture_output=True, encoding="utf-8", errors="replace", timeout=5)
         return res.stdout.strip() == "1"
-    except:
-        return False
+    except (OSError, subprocess.TimeoutExpired):
+        return None
 
+
+def push_focus_to_phone(on):
+    focus.pushed = (on, time.monotonic())
+    sent = push_to_phones({"type": "dnd", "on": on})
+    if adb_link_up:
+        # `set_dnd priority` matches the phone's own DND toggle. The old command
+        # (`cmd notification dnd …`) doesn't exist, and `set_dnd on` would be
+        # total silence that also blocks alarms.
+        res = adb("shell", f"cmd notification set_dnd {'priority' if on else 'off'}", timeout=10)
+        sent = sent or res.returncode == 0
+    print(f"[Focus] Mac Focus {'on' if on else 'off'} → phone" + ("" if sent else " (not delivered)"))
+
+
+def phone_dnd_changed(on):
+    """The phone's DND changed (reported over ADB or the session)."""
+    previous, focus.phone_state = focus.phone_state, on
+    if previous is None or previous == on:
+        return  # first report after connecting, or the same change via the other link
+    pushed_state, pushed_at = focus.pushed
+    if pushed_state == on and time.monotonic() - pushed_at < 30:
+        return  # the phone is just following the Mac
+    print(f"[Phone] DND {'on' if on else 'off'}")
+    send_mac_notification("Nothing Phone", f"Do Not Disturb {'on' if on else 'off'}")
+
+
+def status_polling_loop():
+    """Mac Focus → phone DND, on changes only. (It used to push the current state
+    on every start, switching the phone's DND off whenever the app launched.)"""
+    while True:
+        state = get_macos_focus_state()
+        if state is not None:
+            if focus.mac is None:
+                focus.mac = state
+            elif state != focus.mac:
+                focus.mac = state
+                if phone_link_up():
+                    try:
+                        push_focus_to_phone(state)
+                    except Exception as e:
+                        print(f"[Focus] Error syncing DND to the phone: {e}")
+        time.sleep(5)
+
+
+# ── ADB connection & event stream ───────────────────────────────────────────
 def run_adb_connect(address):
     print(f"[ADB] Attempting connection to: {address}")
     res = adb("connect", address, device=False, timeout=20)
     out = res.stdout.strip()
     print(f"[ADB] Result: {out}")
     if "connected to" in out or "already connected to" in out:
-        config = load_config()
-        config["last_address"] = address
-        save_config(config)
-        # Setup reverse port forward for real-time cursor/media commands
+        update_config(last_address=address)
         adb("-s", address, "reverse", f"tcp:{ADB_REVERSE_PORT}", f"tcp:{LAN_PORT}", device=False)
-        print(f"[ADB] Setup reverse port forward tcp:{ADB_REVERSE_PORT} -> tcp:{LAN_PORT}")
+
 
 def run_adb_connect_safe(address):
-    """Thread-safe ADB connect that prevents race conditions between
-    Bonjour auto-discovery and the monitor loop (C3)."""
+    """Thread-safe ADB connect: Bonjour discovery and the monitor loop can both try."""
     global adb_connecting
     with adb_connect_lock:
         if adb_connecting:
@@ -1305,160 +2127,178 @@ def run_adb_connect_safe(address):
         with adb_connect_lock:
             adb_connecting = False
 
+
 def run_adb_pair(address, code):
     print(f"[ADB] Attempting to pair with: {address}")
-    proc = subprocess.Popen(
-        ["adb", "pair", address],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True
-    )
     try:
-        stdout, stderr = proc.communicate(input=f"{code}\n", timeout=15)
+        proc = subprocess.Popen(["adb", "pair", address], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
+    except OSError as e:
+        return False, str(e)
+    try:
+        stdout, stderr = proc.communicate(input=f"{code}\n", timeout=20)
         out = (stdout or "").strip() + "\n" + (stderr or "").strip()
-        print(f"[ADB Pair Result] {out}")
-        if "Successfully paired to" in out:
-            return True, out
-        else:
-            return False, out
+        return "Successfully paired to" in out, out.strip()
     except Exception as e:
         proc.kill()
         return False, str(e)
 
-# Threads for operations
-def status_polling_loop():
-    # Monitors Focus (Mac -> Android DND sync)
-    # Battery polling removed (L4) — Android app sends real-time battery updates via TCP
-    last_dnd_state = None
-    while True:
-        if app_delegate and app_delegate.connected:
-            # DND Sync (Mac -> Android): prefer the live session, fall back to ADB
-            try:
-                dnd_state = get_macos_focus_state()
-                if dnd_state != last_dnd_state:
-                    last_dnd_state = dnd_state
-                    state_str = "on" if dnd_state else "off"
-                    if push_to_phones({"type": "dnd", "on": dnd_state}):
-                        print(f"[Focus] Pushed Focus Mode '{state_str}' over session")
-                    else:
-                        adb("shell", f"cmd notification dnd {state_str}")
-                        print(f"[Focus] Synced Focus Mode '{state_str}' to Android (ADB)")
-            except Exception as e:
-                print(f"[Focus] Error syncing DND to Android: {e}")
-                
-        time.sleep(10)
 
-def mac_clipboard_watcher():
-    # Watch Mac clipboard for copy events. changeCount is read here on the worker
-    # thread; we only hop to the main thread to read contents when it changes
-    # (was: a blocking main-thread round trip 5x a second, forever).
-    global CURRENT_CLIPBOARD_CONTENT
-    print("[Watcher] Started macOS Clipboard monitor")
-    pb = NSPasteboard.generalPasteboard()
-    while True:
-        try:
-            with objc.autorelease_pool():
-                if pb.changeCount() != LAST_CHANGE_COUNT:
-                    item, count = get_mac_clipboard()
-                    if item and item["type"] == "text":
-                        with sync_state_lock:
-                            is_new = item["data"] != CURRENT_CLIPBOARD_CONTENT
-                            if is_new:
-                                CURRENT_CLIPBOARD_CONTENT = item["data"]
-                        if is_new:
-                            db.add_item(item["data"])
-                            threading.Thread(target=sync_clipboard_to_phone, args=(item,), daemon=True).start()
-                    elif item and item["type"] == "image":
-                        threading.Thread(target=sync_clipboard_to_phone, args=(item,), daemon=True).start()
-        except Exception as e:
-            print(f"[Watcher] Error: {e}")
-            time.sleep(1)
-        time.sleep(0.2)
-
-# The ADB shell script prints TICK every ~5s; if nothing arrives for this long the
-# wireless-ADB link is dead even though `adb shell` hasn't noticed yet.
-ADB_STREAM_STALL_TIMEOUT = 30.0
-
-def android_event_monitor():
-    global ADB_SERIAL, adb_link_up
-    
-    # Persistent shell script to monitor clipboard, focus, and files on Android
-    # Optimized ADB shell script with differentiated polling intervals (L1, L2):
-    # - Clipboard: every 3rd iteration (600ms) — low latency for user-facing sync
-    # - Files/DND: every 25th iteration (~5s) — less frequent, reduces ADB overhead
-    # Clipboard and DND are seeded silently at start so a reconnect doesn't
-    # overwrite the Mac clipboard with a stale phone clip or re-announce DND.
-    # Files are read one per line (names may contain spaces); the phone writes
-    # dot-prefixed .part files first, which `ls` hides until they're complete.
-    shell_script = """
-read_clip() {
-  data_only=$(cmd clipboard get-text 2>/dev/null | sed -e 's/\r//g')
-  if [ -z "$data_only" ]; then
-    curr_clip_raw=$(am broadcast -n "TEMPLATE_HELPER_RECEIVER" -a clipper.get -f 32 2>/dev/null | grep "data=")
-    temp="${curr_clip_raw#*data=\\"}"
-    data_only="${temp%%\\", extras:*}"
-    data_only="${data_only%\\"}"
-  fi
-}
-to_mac=/sdcard/Android/data/com.nothing.airshare/files/ToMac
-mkdir -p "$to_mac"
-read_clip
-last_clip="$data_only"
+# The fallback when ShellBridge can't run (an AirShare app older than v2.11):
+# DND and the ToMac queue via plain shell commands. Clipboard reading only works
+# on ROMs that implement `cmd clipboard` (stock Android doesn't), and text is
+# printed with printf — `echo -n` mangled backslashes and dropped text after "\c".
+LEGACY_SHELL_SCRIPT = r"""
+base=/sdcard/Android/data/com.nothing.airshare/files
+to_mac="$base/ToMac"
+has_clip=0
+if cmd clipboard help 2>&1 | grep -q get-text; then has_clip=1; fi
+clip_on() { [ ! -e "$base/.clip_sync_off" ]; }
+read_clip() { cur=$(cmd clipboard get-text 2>/dev/null); }
+if clip_on; then last_sync=1; else last_sync=0; fi
+echo "CLIPSYNC:$last_sync"
+last_clip=""
+[ "$has_clip" = 1 ] && read_clip && last_clip="$cur"
 last_zen=$(settings get global zen_mode 2>/dev/null)
+echo "FOCUS:$last_zen"
 last_files=""
 count=0
 while true; do
   count=$((count + 1))
-  if [ $((count % 3)) -eq 0 ]; then
+  if [ "$has_clip" = 1 ] && [ $((count % 2)) -eq 0 ] && clip_on; then
     read_clip
-    if [ -n "$data_only" ] && [ "$data_only" != "$last_clip" ]; then
-      encoded=$(echo -n "$data_only" | base64 | tr -d "\\r\\n")
-      echo "CLIPBOARD:$encoded"
-      last_clip="$data_only"
+    if [ -n "$cur" ] && [ "$cur" != "$last_clip" ]; then
+      printf 'CLIPBOARD:%s\n' "$(printf '%s' "$cur" | base64 | tr -d '\r\n')"
+      last_clip="$cur"
     fi
   fi
-  if [ $((count % 25)) -eq 0 ]; then
+  if [ $((count % 10)) -eq 0 ]; then
     echo "TICK"
+    if clip_on; then s=1; else s=0; fi
+    if [ "$s" != "$last_sync" ]; then echo "CLIPSYNC:$s"; last_sync=$s; fi
     curr_zen=$(settings get global zen_mode 2>/dev/null)
-    if [ "$curr_zen" != "$last_zen" ]; then
-      echo "FOCUS:$curr_zen"
-      last_zen="$curr_zen"
-    fi
+    if [ "$curr_zen" != "$last_zen" ]; then echo "FOCUS:$curr_zen"; last_zen="$curr_zen"; fi
     curr_files=$(ls -1 "$to_mac" 2>/dev/null)
     if [ "$curr_files" != "$last_files" ]; then
-      printf '%s\\n' "$curr_files" | while IFS= read -r file; do
+      printf '%s\n' "$curr_files" | while IFS= read -r file; do
         [ -z "$file" ] && continue
-        if ! printf '%s\\n' "$last_files" | grep -qxF -- "$file"; then
-          echo "FILE:$file"
-        fi
+        if ! printf '%s\n' "$last_files" | grep -qxF -- "$file"; then echo "FILE:$file"; fi
       done
       last_files="$curr_files"
     fi
     count=0
   fi
-  sleep 0.2
+  sleep 0.5
 done
 """
-    
-    reconnect_attempts = 0
-    while True:
-        try:
-            # Check if any ADB devices are connected
-            serial = pick_adb_device(list_adb_devices())
 
+
+class AdbBridge:
+    """The running `adb shell` stream: ShellBridge from the phone's APK
+    (preferred: it can read the clipboard in the background and takes clipboard
+    updates on stdin) or the legacy shell script."""
+
+    def __init__(self, proc, kind):
+        self.proc = proc
+        self.kind = kind
+        self.ready = kind == "script"
+        self.lock = threading.Lock()
+
+    def set_clip(self, text, clip_id, age_ms=None):
+        """Queue a clipboard update for ShellBridge, which answers ACK:<id> (or
+        SETERR:<id>). With an age it keeps a newer clip already on the phone."""
+        if self.kind != "helper" or not self.ready or self.proc.poll() is not None:
+            return False
+        age = int(age_ms) if age_ms is not None else -1
+        line = f"SET:{age}:{clip_id}:" + base64.b64encode(text.encode("utf-8", "replace")).decode("ascii") + "\n"
+        try:
+            with self.lock:
+                self.proc.stdin.write(line)
+                self.proc.stdin.flush()
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def stop(self):
+        try:
+            self.proc.kill()
+        except OSError:
+            pass
+
+
+def start_adb_stream(serial, apk_path):
+    if apk_path:
+        command = f"export CLASSPATH={shlex.quote(apk_path)}; exec app_process /system/bin {SHELL_BRIDGE_CLASS}"
+        kind = "helper"
+    else:
+        encoded = base64.b64encode(LEGACY_SHELL_SCRIPT.encode("utf-8")).decode("ascii")
+        command = f"echo {encoded} | base64 -d | sh"
+        kind = "script"
+    proc = subprocess.Popen(["adb", "-s", serial, "shell", command],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            encoding="utf-8", errors="replace", bufsize=1)
+    return AdbBridge(proc, kind)
+
+
+def handle_adb_line(bridge, line):
+    global adb_phone_clip_sync
+    if line.startswith("CLIP:"):
+        age, _, encoded = line[5:].partition(":")
+        try:
+            text = base64.b64decode(encoded, validate=True).decode("utf-8")
+            clipsync.receive_from_phone({"format": "text", "data": text, "age": int(age)}, via="ADB")
+        except (ValueError, UnicodeDecodeError) as e:
+            print(f"[Sync] Bad clipboard line from the phone: {e}")
+    elif line.startswith("CLIPBOARD:"):  # legacy script: a fresh change, no age
+        try:
+            text = base64.b64decode(line[10:], validate=True).decode("utf-8")
+            clipsync.receive_from_phone({"format": "text", "data": text}, via="ADB")
+        except (ValueError, UnicodeDecodeError) as e:
+            print(f"[Sync] Bad clipboard line from the phone: {e}")
+    elif line.startswith("CLIPSYNC:"):
+        adb_phone_clip_sync = line[9:].strip() != "0"
+    elif line.startswith("FOCUS:"):
+        mode = line[6:].strip()
+        if mode.isdigit():
+            phone_dnd_changed(mode != "0")
+    elif line.startswith("FILE:"):
+        rest = line[5:]
+        name = rest.partition(":")[2] if bridge.kind == "helper" else rest
+        if name:
+            print(f"[Android] New file drop: {name}")
+            schedule_pull(name)
+    elif line.startswith("ACK:"):
+        clipsync.acked(line[4:].strip())
+    elif line.startswith("SETERR:"):
+        print("[ShellBridge] Couldn't set the phone clipboard")
+        clipsync.bridge_failed(line[7:].strip())
+    elif line.startswith("ERR:"):
+        print(f"[ShellBridge] {line[4:][:300]}")
+    else:
+        print(f"[ADB Stream] {line[:200]}")
+
+
+def android_event_monitor():
+    global ADB_SERIAL, ADB_DEVICE_ID, adb_link_up, adb_bridge, adb_phone_clip_sync
+    reconnect_attempts = 0
+    helper_failed = set()  # APK paths whose ShellBridge didn't start
+    while True:
+        bridge = None
+        try:
+            serial = pick_adb_device(list_adb_devices())
             if not serial:
-                adb_link_up = False
-                refresh_connection_state()
-                # A live LAN session already carries clipboard/DND/file over TCP —
-                # don't churn ADB reconnects (this was the source of the log spam).
+                if adb_link_up:
+                    adb_link_up = False
+                    refresh_connection_state()
+                    broadcast_status()
+                # A live LAN session already carries everything — don't churn
+                # ADB reconnects (this was the source of the log spam).
                 if has_live_session():
                     reconnect_attempts = 0
                     time.sleep(10)
                     continue
-                # Try the saved address with capped exponential backoff, then give
-                # up (the wireless-debugging port rotates, so a stale address will
-                # never recover — Bonjour re-discovery triggers a fresh connect).
+                # Retry the saved address with capped backoff, then give up (the
+                # wireless-debugging port rotates; Bonjour triggers a fresh connect).
                 config = load_config()
                 if "last_address" in config and reconnect_attempts < MAX_ADB_RECONNECT_ATTEMPTS:
                     reconnect_attempts += 1
@@ -1468,7 +2308,6 @@ done
                     run_adb_connect_safe(config["last_address"])
                     time.sleep(backoff)
                     continue
-
                 time.sleep(15)
                 continue
 
@@ -1476,137 +2315,102 @@ done
                 print(f"[ADB] Using device {serial}")
             ADB_SERIAL = serial
             reconnect_attempts = 0
-            # Setup reverse port forward for real-time cursor/media commands
             adb("reverse", f"tcp:{ADB_REVERSE_PORT}", f"tcp:{LAN_PORT}")
-            print(f"[ADB] Setup reverse port forward tcp:{ADB_REVERSE_PORT} -> tcp:{LAN_PORT}")
-            if app_delegate:
+            if app_delegate and not has_live_session():
                 model_res = adb("shell", "getprop ro.product.model", timeout=5)
                 model = model_res.stdout.strip() if model_res.returncode == 0 else ""
                 app_delegate.device_model = model or "Nothing Phone"
+            apk_path = airshare_apk_path()
+            if apk_path:
+                provision_pin_over_adb()
+                ADB_DEVICE_ID = read_adb_device_id()
+            else:
+                ADB_DEVICE_ID = None
+                print("[ADB] Nothing AirShare isn't installed on the phone; using the basic shell bridge")
+            use_helper = apk_path if apk_path and apk_path not in helper_failed else None
+            adb_phone_clip_sync = True
+            bridge = start_adb_stream(serial, use_helper)
+            adb_bridge = bridge
             adb_link_up = True
             refresh_connection_state()
-                
-            # Dynamically detect installed helper package
-            detect_helper_package()
-            
-            # Spawn persistent shell script using base64 encoding to prevent quoting issues
-            runnable_script = shell_script.replace("TEMPLATE_HELPER_RECEIVER", HELPER_RECEIVER)
-            encoded_script = base64.b64encode(runnable_script.encode('utf-8')).decode('utf-8')
-            proc = subprocess.Popen(
-                ["adb", "-s", serial, "shell", f"echo {encoded_script} | base64 -d | sh"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                bufsize=1
-            )
+            broadcast_status()
+            if bridge.kind == "script":
+                on_link_up()
 
-            last_seen = [time.monotonic()]
+            started = time.monotonic()
+            last_seen = [started]
 
-            def stall_watchdog():
-                while proc.poll() is None:
+            def stall_watchdog(b=bridge):
+                while b.proc.poll() is None:
                     time.sleep(5)
-                    if time.monotonic() - last_seen[0] > ADB_STREAM_STALL_TIMEOUT:
+                    silent = time.monotonic() - last_seen[0]
+                    if silent > ADB_STREAM_STALL_TIMEOUT or (not b.ready and silent > 15):
                         print("[ADB Stream] No heartbeat from phone; restarting stream")
-                        proc.kill()
+                        b.stop()
                         return
 
             threading.Thread(target=stall_watchdog, daemon=True).start()
-            
-            # Read stdout line-by-line blockingly
-            for line in iter(proc.stdout.readline, ""):
+
+            if not apk_path:
+                def install_watchdog(b=bridge):
+                    # Installed while ADB is up: restart the stream so pairing and
+                    # ShellBridge kick in without waiting for a reconnect.
+                    while b.proc.poll() is None:
+                        time.sleep(20)
+                        if b.proc.poll() is None and airshare_apk_path():
+                            print("[ADB] Nothing AirShare was installed; restarting the bridge")
+                            b.stop()
+                            return
+
+                threading.Thread(target=install_watchdog, daemon=True).start()
+
+            for raw in iter(bridge.proc.stdout.readline, ""):
                 last_seen[0] = time.monotonic()
-                line = line.strip().replace('\r', '')
+                line = raw.strip()
                 if not line or line == "TICK":
                     continue
-                
-                # Handle Clipboard Sync
-                if line.startswith("CLIPBOARD:"):
-                    encoded_val = line[len("CLIPBOARD:"):]
-                    if not encoded_val:
-                        continue
-                    try:
-                        decoded_val = base64.b64decode(encoded_val).decode('utf-8')
-                        apply_incoming_clip({"format": "text", "data": decoded_val})
-                    except Exception as e:
-                        print(f"[Sync] Error decoding Android clipboard: {e}")
-                        
-                # Handle Focus/DND Sync
-                elif line.startswith("FOCUS:"):
-                    parts = line.split(":", 1)
-                    if len(parts) < 2:
-                        continue
-                    mode = parts[1]
-                    is_dnd = mode != "0"
-                    status_text = "Enabled" if is_dnd else "Disabled"
-                    print(f"[Android] DND state: {status_text}")
-                    send_mac_notification("Nothing Phone", f"Do Not Disturb {status_text}")
-                    
-                # Handle File Sync (Android -> Mac)
-                elif line.startswith("FILE:"):
-                    filename = line[len("FILE:"):]
-                    if not filename:
-                        continue
-                    print(f"[Android] New file drop: {filename}")
-                    threading.Thread(target=pull_file_from_android, args=(filename,), daemon=True).start()
-                else:
-                    # Ignore all other output/warnings to keep daemon stable
-                    print(f"[ADB Stream Warning] Unexpected line: {line}")
-            
-            proc.wait()
+                if line == "READY":
+                    if not bridge.ready:
+                        bridge.ready = True
+                        print("[ADB] ShellBridge running (background clipboard sync enabled)")
+                        on_link_up()
+                    continue
+                handle_adb_line(bridge, line)
+
+            bridge.proc.wait()
+            if bridge.kind == "helper" and not bridge.ready:
+                print("[ADB] ShellBridge couldn't start on this phone; falling back to the shell script")
+                helper_failed.add(use_helper)
             print("[ADB Stream] Process exited")
         except Exception as e:
             print(f"[ADB Stream] Connection broke: {e}")
+        finally:
+            if bridge:
+                bridge.stop()
+            if adb_bridge is bridge:
+                adb_bridge = None
         adb_link_up = False
+        ADB_DEVICE_ID = None
         refresh_connection_state()
+        broadcast_status()
         time.sleep(3)
 
-# Helper to create styled template images for status bar (drawn once, then reused)
-_dot_images = {}
 
-def create_template_dot(filled=True):
-    if filled in _dot_images:
-        return _dot_images[filled]
-    img = NSImage.alloc().initWithSize_((16, 16))
-    img.setTemplate_(True)
-    img.lockFocus()
-    NSColor.blackColor().set()
-    if filled:
-        path = NSBezierPath.bezierPathWithOvalInRect_(((4, 4), (8, 8)))
-        path.fill()
-    else:
-        path = NSBezierPath.bezierPathWithOvalInRect_(((4, 4), (8, 8)))
-        path.setLineWidth_(1.5)
-        path.stroke()
-    img.unlockFocus()
-    _dot_images[filled] = img
-    return img
-
-def get_current_mac_clipboard_text():
-    pb = NSPasteboard.generalPasteboard()
-    content = pb.stringForType_(NSStringPboardType)
-    return content if content else ""
-
-def push_file_to_android(local_path):
-    try:
-        send_file_to_phone(local_path, confirm_on_mac=True)
-    except Exception as e:
-        print(f"[Error] Failed to send {os.path.basename(local_path)}: {e}")
-        send_mac_notification("Nothing AirShare Error", f"Failed to send {os.path.basename(local_path)}: {e}")
-
+# ── Actions ─────────────────────────────────────────────────────────────────
 def trigger_phone_ring():
     print("[Find My Phone] Triggering phone alarm...")
     if push_to_phones({"type": "find_phone"}):
-        print("[Find My Phone] Broadcast sent successfully over TCP session.")
+        print("[Find My Phone] Sent over the session.")
         return
-
     # Explicit component: Android 8+ never delivers implicit broadcasts to
-    # manifest receivers, so the old bare `-a clipper.ring` was silently dropped.
+    # manifest receivers.
     res = adb("shell", f"am broadcast -n {AIRSHARE_RECEIVER} -a clipper.ring -f 32")
     if res.returncode == 0 and "Permission Denial" not in res.stdout + res.stderr:
-        print("[Find My Phone] Broadcast sent successfully via ADB fallback.")
+        print("[Find My Phone] Sent via ADB.")
     else:
-        print(f"[Find My Phone] Error sending broadcast via ADB: {res.stderr.strip() or res.stdout.strip()}")
+        print(f"[Find My Phone] ADB broadcast failed: {(res.stderr or res.stdout).strip()[:200]}")
         send_mac_notification("Nothing AirShare", "Couldn't reach your phone to ring it.")
+
 
 def run_local_command(cmd_id):
     commands_dict = {
@@ -1618,9 +2422,10 @@ def run_local_command(cmd_id):
     }
     cmd = commands_dict.get(cmd_id)
     if cmd:
-        print(f"[Command] Running: {cmd}")
+        print(f"[Command] Running: {cmd_id}")
         subprocess.Popen(cmd, shell=True)
         send_mac_notification("Command Executed", f"Ran command: {cmd_id.replace('_', ' ').title()}")
+
 
 def show_info_alert(title, text):
     alert = NSAlert.alloc().init()
@@ -1629,28 +2434,27 @@ def show_info_alert(title, text):
     alert.addButtonWithTitle_("OK")
     alert.runModal()
 
+
 def show_accessibility_alert():
     alert = NSAlert.alloc().init()
     alert.setMessageText_("Accessibility Permission Required")
     alert.setInformativeText_(
         "Remote Input features require Accessibility permission to simulate mouse and keyboard events on this Mac.\n\n"
-        "Click 'Grant' to open System Settings, then enable Python in the Accessibility list."
+        "Click 'Grant Permission' to open System Settings, then enable Nothing AirShare in the Accessibility list."
     )
     alert.addButtonWithTitle_("Grant Permission")
     alert.addButtonWithTitle_("Later")
     if alert.runModal() == 1000:
-        # Prompt OS dialog
         AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: True})
-        # Open settings directly
-        workspace = NSWorkspace.sharedWorkspace()
         url = NSURL.URLWithString_("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-        workspace.openURL_(url)
+        NSWorkspace.sharedWorkspace().openURL_(url)
+
 
 def show_commands_alert(popover_vc):
     alert = NSAlert.alloc().init()
     alert.setMessageText_("Run Command on Mac")
     alert.setInformativeText_("Select a predefined command to run on this Mac:")
-    
+
     popup = NSPopUpButton.alloc().initWithFrame_(((0, 0), (240, 24)), pullsDown=False)
     commands = [
         ("Lock Screen", "lock_screen"),
@@ -1659,18 +2463,49 @@ def show_commands_alert(popover_vc):
         ("Take Screenshot", "screenshot"),
         ("Put Mac to Sleep", "sleep")
     ]
-    for label, cmd_id in commands:
+    for label, _ in commands:
         popup.addItemWithTitle_(label)
-        
+
     alert.setAccessoryView_(popup)
     alert.addButtonWithTitle_("Run")
     alert.addButtonWithTitle_("Cancel")
-    
+
     if alert.runModal() == 1000:
         selected_index = popup.indexOfSelectedItem()
         if 0 <= selected_index < len(commands):
-            cmd_label, cmd_id = commands[selected_index]
-            run_local_command(cmd_id)
+            run_local_command(commands[selected_index][1])
+
+
+def show_pin_dialog():
+    """View or change the pairing PIN (it used to live only in config.json)."""
+    NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+    pin = get_pin()
+    alert = NSAlert.alloc().init()
+    alert.setMessageText_(f"Pairing PIN: {pin}")
+    alert.setInformativeText_(
+        "Phones connected over ADB receive this PIN automatically.\n\n"
+        "Otherwise enter it on the phone: Nothing AirShare → ☰ → Settings → Security PIN.\n\n"
+        "To use a different PIN, type 6 to 12 digits below."
+    )
+    alert.addButtonWithTitle_("Done")
+    alert.addButtonWithTitle_("Change PIN")
+    alert.addButtonWithTitle_("New Random PIN")
+    field = NSTextField.alloc().initWithFrame_(((0, 0), (240, 24)))
+    field.setPlaceholderString_("New PIN")
+    alert.setAccessoryView_(field)
+    response = alert.runModal()
+    if response == 1001:
+        new_pin = str(field.stringValue()).strip()
+        if not (new_pin.isascii() and new_pin.isdigit() and 6 <= len(new_pin) <= 12):
+            show_info_alert("PIN not changed", "Use 6 to 12 digits — the phone's PIN field is numeric.")
+            return
+        set_pin(new_pin)
+    elif response == 1002:
+        set_pin(generate_pin())
+    else:
+        return
+    show_info_alert("PIN changed", f"The new PIN is {get_pin()}.\n\nEnter it on your phone unless it's connected over ADB.")
+
 
 class CardView(NSView):
     def initWithFrame_icon_title_action_(self, frame, icon, title, action):
@@ -1688,7 +2523,7 @@ class CardView(NSView):
         self.icon_label = NSTextField.labelWithString_(self.icon)
         self.icon_label.setFont_(NSFont.systemFontOfSize_(24))
         self.icon_label.setFrame_(((0, self.frame().size.height - 45), (self.frame().size.width, 30)))
-        self.icon_label.setAlignment_(1) # NSTextAlignmentCenter
+        self.icon_label.setAlignment_(1)  # NSTextAlignmentCenter
         self.icon_label.setTextColor_(NSColor.whiteColor())
         self.icon_label.setEditable_(False)
         self.icon_label.setSelectable_(False)
@@ -1699,7 +2534,7 @@ class CardView(NSView):
         self.title_label = NSTextField.labelWithString_(self.title)
         self.title_label.setFont_(NSFont.boldSystemFontOfSize_(11))
         self.title_label.setFrame_(((0, 10), (self.frame().size.width, 20)))
-        self.title_label.setAlignment_(1) # NSTextAlignmentCenter
+        self.title_label.setAlignment_(1)  # NSTextAlignmentCenter
         self.title_label.setTextColor_(NSColor.whiteColor())
         self.title_label.setEditable_(False)
         self.title_label.setSelectable_(False)
@@ -1709,32 +2544,26 @@ class CardView(NSView):
 
     def drawRect_(self, rect):
         bounds = self.bounds()
-        bg_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(0.08, 0.08, 0.08, 1.0)
-        bg_color.setFill()
+        NSColor.colorWithCalibratedRed_green_blue_alpha_(0.08, 0.08, 0.08, 1.0).setFill()
         path = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(bounds, 12, 12)
         path.fill()
-        
-        # Border
         if self.hovered:
             border_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(211/255.0, 47/255.0, 47/255.0, 1.0)
             path.setLineWidth_(2.0)
         else:
             border_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(0.2, 0.2, 0.2, 1.0)
             path.setLineWidth_(1.0)
-            
         border_color.setStroke()
         path.stroke()
 
     def updateTrackingAreas(self):
         if self.tracking_area:
             self.removeTrackingArea_(self.tracking_area)
-        options = 0x01 | 0x10 | 0x20
+        # MouseEnteredAndExited | ActiveAlways | InVisibleRect. The old options
+        # combined two "active" flags, which is invalid, so hover never showed.
+        options = 0x01 | 0x80 | 0x200
         self.tracking_area = NSTrackingArea.alloc().initWithRect_options_owner_userInfo_(
-            self.bounds(),
-            options,
-            self,
-            None
-        )
+            self.bounds(), options, self, None)
         self.addTrackingArea_(self.tracking_area)
         objc.super(CardView, self).updateTrackingAreas()
 
@@ -1750,61 +2579,78 @@ class CardView(NSView):
         if self.action:
             self.action()
 
+
+def make_button(frame, title, target, action):
+    btn = NSButton.alloc().initWithFrame_(frame)
+    btn.setTitle_(title)
+    btn.setBezelStyle_(NSBezelStyleRounded)
+    btn.setTarget_(target)
+    btn.setAction_(action)
+    return btn
+
+
+def choose_files():
+    """NSOpenPanel on the main thread; returns a list of paths."""
+    NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+    panel = NSOpenPanel.openPanel()
+    panel.setCanChooseFiles_(True)
+    panel.setCanChooseDirectories_(False)
+    panel.setAllowsMultipleSelection_(True)
+    if panel.runModal() != 1:  # NSModalResponseOK
+        return []
+    return [str(url.path()) for url in panel.URLs() if url.path()]
+
+
 class NothingPopoverViewController(NSViewController):
     def init(self):
-        print("[PopoverVC] init called")
         self = objc.super(NothingPopoverViewController, self).init()
         if self:
             self.app_delegate = None
             self.button_device_map = {}
             self.button_history_map = {}
             self._last_snapshot = None
-        print(f"[PopoverVC] init returning {self}")
         return self
 
     def loadView(self):
-        print("[PopoverVC] loadView called")
         self.main_effect_view = NSVisualEffectView.alloc().initWithFrame_(((0, 0), (360, 530)))
         self.main_effect_view.setMaterial_(4)
         self.main_effect_view.setBlendingMode_(0)
         self.main_effect_view.setState_(1)
         self.main_effect_view.setAppearance_(NSAppearance.appearanceNamed_("NSAppearanceNameDarkAqua"))
-        
+
         self.content_view = NSView.alloc().initWithFrame_(((0, 0), (360, 530)))
         self.main_effect_view.addSubview_(self.content_view)
         self.setView_(self.main_effect_view)
-        
-        print("[PopoverVC] calling setup_ui")
         self.setup_ui()
-        print("[PopoverVC] loadView finished")
 
     def setup_ui(self):
+        red = NSColor.colorWithCalibratedRed_green_blue_alpha_(211/255.0, 47/255.0, 47/255.0, 1.0)
         # Header
         header_bg = NSView.alloc().initWithFrame_(((0, 490), (360, 40)))
         header_bg.setWantsLayer_(True)
         header_bg.layer().setBackgroundColor_(NSColor.blackColor().CGColor())
-        
+
         dot_label = NSTextField.labelWithString_("●")
         dot_label.setFont_(NSFont.boldSystemFontOfSize_(14))
-        dot_label.setTextColor_(NSColor.colorWithCalibratedRed_green_blue_alpha_(211/255.0, 47/255.0, 47/255.0, 1.0))
+        dot_label.setTextColor_(red)
         dot_label.setFrame_(((16, 10), (15, 20)))
         header_bg.addSubview_(dot_label)
-        
+
         title_label = NSTextField.labelWithString_("NOTHING AIRSHARE")
         title_label.setFont_(NSFont.boldSystemFontOfSize_(13))
         title_label.setTextColor_(NSColor.whiteColor())
         title_label.setFrame_(((32, 10), (200, 20)))
         header_bg.addSubview_(title_label)
-        
+
         version_label = NSTextField.labelWithString_(f"v{APP_VERSION}")
         version_label.setFont_(NSFont.systemFontOfSize_(10))
         version_label.setTextColor_(NSColor.grayColor())
         version_label.setFrame_(((300, 10), (44, 20)))
         version_label.setAlignment_(2)
         header_bg.addSubview_(version_label)
-        
+
         self.content_view.addSubview_(header_bg)
-        
+
         # Status Card
         self.status_card = NSView.alloc().initWithFrame_(((16, 410), (328, 70)))
         self.status_card.setWantsLayer_(True)
@@ -1812,135 +2658,111 @@ class NothingPopoverViewController(NSViewController):
         self.status_card.layer().setBackgroundColor_(NSColor.colorWithCalibratedRed_green_blue_alpha_(0.08, 0.08, 0.08, 1.0).CGColor())
         self.status_card.layer().setBorderWidth_(1)
         self.status_card.layer().setBorderColor_(NSColor.colorWithCalibratedRed_green_blue_alpha_(0.2, 0.2, 0.2, 1.0).CGColor())
-        
+
         self.status_dot = NSTextField.labelWithString_("●")
         self.status_dot.setFont_(NSFont.boldSystemFontOfSize_(12))
         self.status_dot.setFrame_(((16, 40), (15, 20)))
         self.status_card.addSubview_(self.status_dot)
-        
+
         self.status_title = NSTextField.labelWithString_("Searching...")
         self.status_title.setFont_(NSFont.boldSystemFontOfSize_(12))
         self.status_title.setTextColor_(NSColor.whiteColor())
         self.status_title.setFrame_(((32, 40), (200, 20)))
         self.status_card.addSubview_(self.status_title)
-        
-        self.status_subtitle = NSTextField.labelWithString_("Please connect wireless ADB or check Bonjour")
+
+        self.btn_pin = make_button(((236, 36), (80, 26)), "🔑 PIN", self, "pinClicked:")
+        self.status_card.addSubview_(self.btn_pin)
+
+        self.status_subtitle = NSTextField.labelWithString_("Open Nothing AirShare on your phone")
         self.status_subtitle.setFont_(NSFont.systemFontOfSize_(10))
         self.status_subtitle.setTextColor_(NSColor.grayColor())
-        self.status_subtitle.setFrame_(((16, 15), (296, 20)))
+        self.status_subtitle.setFrame_(((16, 12), (300, 20)))
         self.status_card.addSubview_(self.status_subtitle)
-        
+
         self.content_view.addSubview_(self.status_card)
-        
+
         # Action Cards Grid
-        self.card_clipboard = CardView.alloc().initWithFrame_icon_title_action_(
-            ((16, 325), (100, 75)), "📋", "Clipboard", self.action_clipboard
-        )
-        self.card_send = CardView.alloc().initWithFrame_icon_title_action_(
-            ((130, 325), (100, 75)), "📁", "Send Files", self.action_send_files
-        )
-        self.card_remote = CardView.alloc().initWithFrame_icon_title_action_(
-            ((244, 325), (100, 75)), "🖱️", "Remote Input", self.action_remote_input
-        )
-        
-        self.card_media = CardView.alloc().initWithFrame_icon_title_action_(
-            ((16, 245), (100, 75)), "🎵", "Media", self.action_media
-        )
-        self.card_find = CardView.alloc().initWithFrame_icon_title_action_(
-            ((130, 245), (100, 75)), "📱", "Find Phone", self.action_find_phone
-        )
-        self.card_commands = CardView.alloc().initWithFrame_icon_title_action_(
-            ((244, 245), (100, 75)), "⚙️", "Commands", self.action_commands
-        )
-        
-        self.content_view.addSubview_(self.card_clipboard)
-        self.content_view.addSubview_(self.card_send)
-        self.content_view.addSubview_(self.card_remote)
-        self.content_view.addSubview_(self.card_media)
-        self.content_view.addSubview_(self.card_find)
-        self.content_view.addSubview_(self.card_commands)
-        
+        cards = [
+            ((16, 325), "📋", "Clipboard", self.action_clipboard),
+            ((130, 325), "📁", "Send Files", self.action_send_files),
+            ((244, 325), "🖱️", "Remote Input", self.action_remote_input),
+            ((16, 245), "🎵", "Media", self.action_media),
+            ((130, 245), "📱", "Find Phone", self.action_find_phone),
+            ((244, 245), "⚙️", "Commands", self.action_commands),
+        ]
+        for origin, icon, title, action in cards:
+            card = CardView.alloc().initWithFrame_icon_title_action_((origin, (100, 75)), icon, title, action)
+            self.content_view.addSubview_(card)
+
         # Nearby Devices Section
         self.devices_section_title = NSTextField.labelWithString_("─── NEARBY DEVICES ───")
         self.devices_section_title.setFont_(NSFont.boldSystemFontOfSize_(9))
-        self.devices_section_title.setTextColor_(NSColor.colorWithCalibratedRed_green_blue_alpha_(211/255.0, 47/255.0, 47/255.0, 1.0))
+        self.devices_section_title.setTextColor_(red)
         self.devices_section_title.setFrame_(((16, 215), (328, 15)))
         self.content_view.addSubview_(self.devices_section_title)
-        
+
         self.devices_container = NSView.alloc().initWithFrame_(((16, 165), (328, 45)))
         self.content_view.addSubview_(self.devices_container)
-        
+
         # Clipboard History Section
         self.clipboard_section_title = NSTextField.labelWithString_("─── CLIPBOARD HISTORY ───")
         self.clipboard_section_title.setFont_(NSFont.boldSystemFontOfSize_(9))
-        self.clipboard_section_title.setTextColor_(NSColor.colorWithCalibratedRed_green_blue_alpha_(211/255.0, 47/255.0, 47/255.0, 1.0))
+        self.clipboard_section_title.setTextColor_(red)
         self.clipboard_section_title.setFrame_(((16, 140), (328, 15)))
         self.content_view.addSubview_(self.clipboard_section_title)
-        
+
         self.clipboard_container = NSView.alloc().initWithFrame_(((16, 80), (328, 55)))
         self.content_view.addSubview_(self.clipboard_container)
-        
+
         # Bottom Action Buttons
-        self.btn_open_folder = NSButton.alloc().initWithFrame_(((16, 40), (158, 32)))
-        self.btn_open_folder.setTitle_("Open NothingDrop")
-        self.btn_open_folder.setBezelStyle_(NSBezelStyleRounded)
-        self.btn_open_folder.setTarget_(self)
-        self.btn_open_folder.setAction_("openFolderClicked:")
-        self.content_view.addSubview_(self.btn_open_folder)
-        
-        self.btn_connect_adb = NSButton.alloc().initWithFrame_(((186, 40), (158, 32)))
-        self.btn_connect_adb.setTitle_("Connect ADB")
-        self.btn_connect_adb.setBezelStyle_(NSBezelStyleRounded)
-        self.btn_connect_adb.setTarget_(self)
-        self.btn_connect_adb.setAction_("connectAdbClicked:")
-        self.content_view.addSubview_(self.btn_connect_adb)
-        
-        # Quit Button
-        self.btn_quit = NSButton.alloc().initWithFrame_(((16, 6), (328, 32)))
-        self.btn_quit.setTitle_("Quit Nothing Sync")
-        self.btn_quit.setBezelStyle_(NSBezelStyleRounded)
-        self.btn_quit.setTarget_(self)
-        self.btn_quit.setAction_("quitClicked:")
+        self.btn_open_folder = make_button(((16, 40), (104, 32)), "Open Folder", self, "openFolderClicked:")
+        self.btn_airdrop = make_button(((128, 40), (104, 32)), "AirDrop Last", self, "airdropClicked:")
+        self.btn_connect_adb = make_button(((240, 40), (104, 32)), "Connect ADB", self, "connectAdbClicked:")
+        for btn in (self.btn_open_folder, self.btn_airdrop, self.btn_connect_adb):
+            self.content_view.addSubview_(btn)
+
+        self.btn_quit = make_button(((16, 6), (328, 32)), "Quit Nothing AirShare", self, "quitClicked:")
         self.content_view.addSubview_(self.btn_quit)
-        
+
         self.refresh_data()
 
     def refresh_data(self, force=False):
         # Runs every 2s while the popover is open; only rebuild when something
         # visible changed instead of tearing down and recreating every row.
         delegate = self.app_delegate
-        devices = list(bonjour_manager.discovered_devices) if bonjour_manager else []
+        devices = [name for name, _, _, _ in bonjour_peers()]
         history = db.get_history() if db else []
+        connected = bool(delegate and delegate.connected)
         snapshot = (
-            bool(delegate and delegate.connected),
+            connected, links_description(), len(outbox),
             getattr(delegate, "battery_level", None), getattr(delegate, "charging", None),
             getattr(delegate, "device_model", None), tuple(devices[:3]), tuple(history[:3]),
+            bool(LAST_RECEIVED_FILE and os.path.exists(LAST_RECEIVED_FILE)),
         )
         if snapshot == self._last_snapshot and not force:
             return
         self._last_snapshot = snapshot
 
-        # Clear stale button maps to prevent memory leaks (M4)
         self.button_device_map.clear()
         self.button_history_map.clear()
-        # Update Status Card
-        if self.app_delegate and self.app_delegate.connected:
+        if connected:
             self.status_dot.setTextColor_(NSColor.greenColor())
             self.status_title.setStringValue_("Connected")
-            
-            battery = self.app_delegate.battery_level
-            charging_str = " (Charging)" if self.app_delegate.charging else ""
-            device_model = getattr(self.app_delegate, "device_model", "Nothing Phone")
-            self.status_subtitle.setStringValue_(f"{device_model}  ·  Battery {battery}%{charging_str}")
+            battery = delegate.battery_level
+            battery_str = f"Battery {battery}%" if battery != "--" else "Battery —"
+            if delegate.charging:
+                battery_str += " ⚡️"
+            parts = [delegate.device_model or "Nothing Phone", battery_str, links_description()]
+            self.status_subtitle.setStringValue_("  ·  ".join(p for p in parts if p))
         else:
             self.status_dot.setTextColor_(NSColor.redColor())
             self.status_title.setStringValue_("Searching...")
-            self.status_subtitle.setStringValue_("Please connect wireless ADB or check Bonjour")
-            
-        # Update Nearby Devices
+            waiting = f"  ·  {len(outbox)} file(s) waiting" if len(outbox) else ""
+            self.status_subtitle.setStringValue_(f"Open Nothing AirShare on your phone{waiting}")
+        self.btn_airdrop.setEnabled_(bool(LAST_RECEIVED_FILE and os.path.exists(LAST_RECEIVED_FILE)))
+
         for subview in list(self.devices_container.subviews()):
             subview.removeFromSuperview()
-            
         y_offset = 25
         if not devices:
             lbl = NSTextField.labelWithString_("No nearby sharing devices found")
@@ -1949,29 +2771,21 @@ class NothingPopoverViewController(NSViewController):
             lbl.setFrame_(((0, y_offset), (328, 18)))
             self.devices_container.addSubview_(lbl)
         else:
-            for name in devices[:3]:  # Show up to 3 nearby devices (M3)
-                row_view = NSView.alloc().initWithFrame_(((0, y_offset), (328, 20)))
+            for name in devices[:3]:
+                row_view = NSView.alloc().initWithFrame_(((0, y_offset), (328, 22)))
                 device_lbl = NSTextField.labelWithString_(f"📱 {name}")
                 device_lbl.setFont_(NSFont.systemFontOfSize_(12))
                 device_lbl.setTextColor_(NSColor.whiteColor())
-                device_lbl.setFrame_(((0, 0), (200, 20)))
+                device_lbl.setFrame_(((0, 1), (230, 20)))
                 row_view.addSubview_(device_lbl)
-                
-                btn = NSButton.alloc().initWithFrame_(((240, -4), (88, 24)))
-                btn.setTitle_("Send File")
-                btn.setBezelStyle_(NSBezelStyleRounded)
-                btn.setTarget_(self)
-                btn.setAction_("sendToNearbyDevice:")
+                btn = make_button(((240, -2), (88, 24)), "Send File", self, "sendToNearbyDevice:")
                 self.button_device_map[btn] = name
                 row_view.addSubview_(btn)
-                
                 self.devices_container.addSubview_(row_view)
                 y_offset -= 22
-                
-        # Update Clipboard History
+
         for subview in list(self.clipboard_container.subviews()):
             subview.removeFromSuperview()
-            
         y_offset = 32
         if not history:
             lbl = NSTextField.labelWithString_("Clipboard history is empty")
@@ -1980,96 +2794,100 @@ class NothingPopoverViewController(NSViewController):
             lbl.setFrame_(((0, y_offset), (328, 18)))
             self.clipboard_container.addSubview_(lbl)
         else:
-            for text in history[:3]:  # Show 3 clipboard history items as documented in README (M2)
+            for text in history[:3]:
                 display_text = text.replace('\n', ' ')
                 if len(display_text) > 42:
                     display_text = display_text[:39] + "..."
-                    
                 row_btn = NSButton.alloc().initWithFrame_(((0, y_offset), (328, 20)))
                 row_btn.setButtonType_(0)
                 row_btn.setBezelStyle_(1)
                 row_btn.setBordered_(False)
-                row_btn.setTitle_(f"● {display_text}")
-                row_btn.setFont_(NSFont.systemFontOfSize_(11))
                 row_btn.setAlignment_(0)
-                
-                attr_title = NSMutableAttributedString.alloc().initWithString_attributes_(
+                row_btn.setAttributedTitle_(NSMutableAttributedString.alloc().initWithString_attributes_(
                     f"● {display_text}",
-                    {
-                        NSForegroundColorAttributeName: NSColor.lightGrayColor(),
-                        NSFontAttributeName: NSFont.systemFontOfSize_(11)
-                    }
-                )
-                row_btn.setAttributedTitle_(attr_title)
-                
+                    {NSForegroundColorAttributeName: NSColor.lightGrayColor(),
+                     NSFontAttributeName: NSFont.systemFontOfSize_(11)}))
                 row_btn.setTarget_(self)
                 row_btn.setAction_("historyItemClicked:")
                 self.button_history_map[row_btn] = text
-                
                 self.clipboard_container.addSubview_(row_btn)
                 y_offset -= 22
 
     @objc.IBAction
     def historyItemClicked_(self, sender):
-        print(f"[PopoverVC] historyItemClicked_ called with sender {sender}")
         text = self.button_history_map.get(sender)
         if text:
-            set_mac_clipboard("text", text)
+            # Treated as a fresh copy: the watcher stores it and syncs it once
+            # (it used to be pushed twice).
+            set_mac_clipboard("text", text, as_local=True)
             send_mac_notification("Clipboard Restored", f"Restored: {text[:30]}")
-            self.refresh_data()
-            if self.app_delegate and self.app_delegate.connected:
-                threading.Thread(target=sync_clipboard_to_phone, args=({"type": "text", "data": text},), daemon=True).start()
 
     @objc.IBAction
     def sendToNearbyDevice_(self, sender):
-        print(f"[PopoverVC] sendToNearbyDevice_ called with sender {sender}")
+        # Used to build a fake NSMenuItem by setting an attribute on a plain
+        # NSObject, which raised AttributeError — the button did nothing.
         device_name = self.button_device_map.get(sender)
-        if device_name and self.app_delegate:
-            fake_sender = NSObject.alloc().init()
-            fake_sender.representedObject = lambda: device_name
-            self.app_delegate.sendFileToDevice_(fake_sender)
+        if not device_name:
+            return
+        if self.app_delegate:
+            self.app_delegate.close_popover()
+        for path in choose_files():
+            threading.Thread(target=send_file_to_named_device, args=(path, device_name), daemon=True).start()
+
+    @objc.IBAction
+    def pinClicked_(self, sender):
+        if self.app_delegate:
+            self.app_delegate.close_popover()
+        show_pin_dialog()
+
+    @objc.IBAction
+    def airdropClicked_(self, sender):
+        if self.app_delegate:
+            self.app_delegate.airdropLastFile_(sender)
 
     @objc.IBAction
     def openFolderClicked_(self, sender):
-        print(f"[PopoverVC] openFolderClicked_ called with sender {sender}")
         if self.app_delegate:
             self.app_delegate.openNothingDrop_(sender)
 
     @objc.IBAction
     def connectAdbClicked_(self, sender):
-        print(f"[PopoverVC] connectAdbClicked_ called with sender {sender}")
         if self.app_delegate:
             self.app_delegate.connectADB_(sender)
 
     @objc.IBAction
     def quitClicked_(self, sender):
-        print(f"[PopoverVC] quitClicked_ called with sender {sender}")
         if self.app_delegate:
             self.app_delegate.quitApp_(sender)
 
+    @objc.python_method
     def action_clipboard(self):
-        clip_text = get_current_mac_clipboard_text()
-        if clip_text:
-            send_mac_notification("Nothing Clipboard", "Syncing clipboard to phone...")
-            threading.Thread(target=sync_clipboard_to_phone, args=({"type": "text", "data": clip_text},), daemon=True).start()
-        else:
+        if not get_current_mac_clipboard_text():
             send_mac_notification("Nothing Clipboard", "Mac clipboard is empty.")
+            return
 
+        def send():
+            if clipsync.force_send_current():
+                send_mac_notification("Nothing Clipboard", "Clipboard sent to your phone.")
+            else:
+                send_mac_notification("Nothing Clipboard", "Phone not reachable — it will get the clipboard when it reconnects.")
+        threading.Thread(target=send, daemon=True).start()
+
+    @objc.python_method
     def action_send_files(self):
-        if self.app_delegate and self.app_delegate.connected:
-            from AppKit import NSOpenPanel
-            panel = NSOpenPanel.openPanel()
-            panel.setCanChooseFiles_(True)
-            panel.setCanChooseDirectories_(False)
-            panel.setAllowsMultipleSelection_(False)
-            if panel.runModal() == 1:
-                file_path = panel.URL().path()
-                if file_path:
-                    send_mac_notification("Nothing AirShare", f"Sending {os.path.basename(file_path)}...")
-                    threading.Thread(target=push_file_to_android, args=(file_path,), daemon=True).start()
-        else:
-            send_mac_notification("Nothing AirShare", "No connected phone. Connect via ADB first.")
+        if self.app_delegate:
+            self.app_delegate.close_popover()
+        paths = choose_files()
+        if paths and not phone_link_up():
+            send_mac_notification("Nothing AirShare", "Phone not connected — files will be sent when it reconnects.")
 
+        def send_all():
+            for path in paths:
+                send_file_to_phone(path)
+        if paths:
+            threading.Thread(target=send_all, daemon=True).start()
+
+    @objc.python_method
     def action_remote_input(self):
         if AXIsProcessTrusted():
             show_info_alert(
@@ -2079,93 +2897,110 @@ class NothingPopoverViewController(NSViewController):
         else:
             show_accessibility_alert()
 
+    @objc.python_method
     def action_media(self):
         show_info_alert(
             "Media Control",
             "To control media/volume on this Mac, open 'Nothing AirShare' on your Nothing Phone, tap 'Media Remote' and use the play, pause, next, and previous buttons."
         )
 
+    @objc.python_method
     def action_find_phone(self):
-        if self.app_delegate and self.app_delegate.connected:
+        if phone_link_up():
             send_mac_notification("Nothing Phone", "Triggering alarm on your Nothing Phone...")
             threading.Thread(target=trigger_phone_ring, daemon=True).start()
         else:
             send_mac_notification("Nothing AirShare", "Phone not connected. Cannot find phone.")
 
+    @objc.python_method
     def action_commands(self):
         show_commands_alert(self)
+
 
 # App startup logic
 class ApplicationBootstrap(NSObject):
     def applicationDidFinishLaunching_(self, notification):
         global app_delegate, db, bonjour_manager
-        
-        # Instantiate history database
+
         db = ClipboardHistoryDB()
-        
-        # Instantiate and start Bonjour Manager
         bonjour_manager = BonjourManager.alloc().init()
         bonjour_manager.start()
 
-        # Start P2P TCP Server
-        threading.Thread(target=mac_tcp_server_loop, daemon=True).start()
-        
-        # Setup Status Bar
+        # Status bar item
         self.status_item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSVariableStatusItemLength)
         button = self.status_item.button()
         button.setImage_(create_template_dot(filled=False))
-        button.setImagePosition_(2) # NSImageLeft
-        
-        # Initialise state before publishing app_delegate: the TCP server thread is
-        # already running and a phone that connects instantly reads these.
+        button.setImagePosition_(2)  # NSImageLeft
+
+        # Initialise state before publishing app_delegate: the server thread
+        # starts below and a phone that connects instantly reads these.
         self.connected = False
         self.battery_level = "--"
         self.charging = False
         self.device_model = "Nothing Phone"
+        self._refresh_timer = None
+        self.observer = None
         app_delegate = self
-        
-        # Create Popover and Popover ViewController
+
         self.popover = NSPopover.alloc().init()
-        self.popover.setBehavior_(1) # NSPopoverBehaviorTransient
+        self.popover.setBehavior_(1)  # NSPopoverBehaviorTransient
         self.popover.setContentSize_((360, 530))
-        
         self.popover_vc = NothingPopoverViewController.alloc().init()
         self.popover_vc.app_delegate = self
         self.popover.setContentViewController_(self.popover_vc)
-        
-        # Attach an empty NSMenu with delegate — the ONLY reliable way to detect
-        # status bar clicks in pyobjc on modern macOS. Button setAction_/setTarget_
-        # does NOT work because pyobjc processes don't receive status bar button
-        # action messages. Instead, we intercept menuWillOpen_ to show our popover.
+
+        # An empty NSMenu with a delegate is the reliable way to detect status
+        # bar clicks from pyobjc; menuWillOpen_ shows the popover instead.
         self._status_menu = NSMenu.alloc().init()
         self._status_menu.setDelegate_(self)
         self.status_item.setMenu_(self._status_menu)
-        
-        # Build default menu UI
+
         self.updateUIOnMainThread()
-        
-        # Start background threads
+
+        threading.Thread(target=mac_tcp_server_loop, daemon=True).start()
         threading.Thread(target=android_event_monitor, daemon=True).start()
         threading.Thread(target=mac_clipboard_watcher, daemon=True).start()
         threading.Thread(target=status_polling_loop, daemon=True).start()
         threading.Thread(target=heartbeat_loop, daemon=True).start()
-        
-        # Start file watchdog on macOS Drop folder and Downloads folder for AirDrop forwarding
-        observer = Observer()
-        observer.schedule(MacDropHandler(), DROP_ZONE_MAC, recursive=False)
+
+        # Watch ~/NothingDrop (Mac → phone) and ~/Downloads (AirDrop forwarding)
+        self.observer = Observer()
+        self.observer.schedule(MacDropHandler(DROP_ZONE_MAC), DROP_ZONE_MAC, recursive=False)
         downloads_dir = os.path.expanduser("~/Downloads")
         if os.path.exists(downloads_dir):
-            observer.schedule(DownloadsAirDropHandler(), downloads_dir, recursive=False)
-        observer.start()
+            self.observer.schedule(DownloadsAirDropHandler(downloads_dir), downloads_dir, recursive=False)
+        self.observer.start()
 
+        NSWorkspace.sharedWorkspace().notificationCenter().addObserver_selector_name_object_(
+            self, "macDidWake:", NSWorkspaceDidWakeNotification, None)
+
+    def macDidWake_(self, notification):
+        # Sockets may have died while asleep: probe now instead of waiting for
+        # the heartbeat timeout.
+        print("[Power] Mac woke up; checking links")
+        for s in live_sessions():
+            s.send({"type": "ping"})
+
+    def applicationWillTerminate_(self, notification):
+        print("[Shutdown] Closing sessions and the ADB stream")
+        for s in live_sessions():
+            s.close()
+        if adb_bridge:
+            adb_bridge.stop()
+        if self.observer:
+            self.observer.stop()
+
+    @objc.python_method
     def set_connected(self, val):
+        # Called from worker threads: no AppKit calls here, update_menu hops to
+        # the main thread (the popover's own timer refreshes link details).
         if self.connected == val:
             return
         self.connected = val
         self.update_menu()
 
+    @objc.python_method
     def update_battery_level_charging(self, level, charging):
-        # Deduplicate battery updates — only update if value actually changed (M5)
         new_level = str(level)
         if new_level == self.battery_level and charging == self.charging:
             return
@@ -2173,73 +3008,52 @@ class ApplicationBootstrap(NSObject):
         self.charging = charging
         self.update_menu()
 
+    @objc.python_method
     def update_menu(self):
-        self.performSelectorOnMainThread_withObject_waitUntilDone_(
-            "updateUIOnMainThread", None, False
-        )
+        self.performSelectorOnMainThread_withObject_waitUntilDone_("updateUIOnMainThread", None, False)
 
-    # NSMenuDelegate: intercept menu open to show popover instead
+    @objc.python_method
+    def close_popover(self):
+        if self.popover.isShown():
+            self.popover.performClose_(None)
+            self._stopRefreshTimer()
+
     @objc.signature(b'v@:@')
     def menuWillOpen_(self, menu):
-        print("[MenuDelegate] menuWillOpen_ called!")
-        # Cancel the (empty) menu from actually appearing
         menu.cancelTracking()
-        # Toggle the popover
         self._togglePopover()
 
     def _togglePopover(self):
-        print("[Popover] _togglePopover called!")
         button = self.status_item.button()
-        print(f"[Popover] Is shown? {self.popover.isShown()}")
         if self.popover.isShown():
             self.popover.performClose_(None)
-            # Stop auto-refresh timer when popover closes (M1)
             self._stopRefreshTimer()
-        else:
-            # Activate the app so the popover can become key window
-            NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
-            if self.popover_vc.isViewLoaded():
-                try:
-                    self.popover_vc.refresh_data()
-                except Exception as e:
-                    import traceback
-                    print(f"[Popover] Error in refresh_data: {e}")
-                    traceback.print_exc()
-            else:
-                print("[Popover] View controller view not loaded yet, skipping pre-refresh")
-            print("[Popover] Showing popover relative to status bar button...")
-            self.popover.showRelativeToRect_ofView_preferredEdge_(
-                button.bounds(),
-                button,
-                1 # NSMinYEdge
-            )
+            return
+        NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+        if self.popover_vc.isViewLoaded():
             try:
-                self.popover.contentViewController().view().window().makeKeyWindow()
-                print("[Popover] Popover window made key window.")
+                self.popover_vc.refresh_data()
             except Exception as e:
-                print(f"[Popover] Error making window key: {e}")
-            # Start auto-refresh timer while popover is open (M1)
-            self._startRefreshTimer()
+                print(f"[Popover] Error in refresh_data: {e}")
+        self.popover.showRelativeToRect_ofView_preferredEdge_(button.bounds(), button, 1)  # NSMinYEdge
+        try:
+            self.popover.contentViewController().view().window().makeKeyWindow()
+        except Exception as e:
+            print(f"[Popover] Error making window key: {e}")
+        self._startRefreshTimer()
 
     def _startRefreshTimer(self):
-        """Start a 2-second repeating timer to auto-refresh popover data (M1)."""
-        from Foundation import NSTimer, NSRunLoop, NSDefaultRunLoopMode
-        if hasattr(self, '_refresh_timer') and self._refresh_timer:
+        if self._refresh_timer:
             self._refresh_timer.invalidate()
         self._refresh_timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
-            2.0, self, "_refreshTimerFired:", None, True
-        )
-        print("[Popover] Auto-refresh timer started (2s interval)")
+            2.0, self, "_refreshTimerFired:", None, True)
 
     def _stopRefreshTimer(self):
-        """Stop the popover auto-refresh timer."""
-        if hasattr(self, '_refresh_timer') and self._refresh_timer:
+        if self._refresh_timer:
             self._refresh_timer.invalidate()
             self._refresh_timer = None
-            print("[Popover] Auto-refresh timer stopped")
 
     def _refreshTimerFired_(self, timer):
-        """Called by NSTimer every 2 seconds while popover is open."""
         if self.popover.isShown() and self.popover_vc.isViewLoaded():
             try:
                 self.popover_vc.refresh_data()
@@ -2250,119 +3064,40 @@ class ApplicationBootstrap(NSObject):
 
     def updateUIOnMainThread(self):
         if self.connected:
-            battery_str = f" {self.battery_level}%"
-            if self.charging:
+            battery_str = f" {self.battery_level}%" if self.battery_level != "--" else ""
+            if self.charging and battery_str:
                 battery_str += " ⚡️"
             self.status_item.button().setTitle_(battery_str)
             self.status_item.button().setImage_(create_template_dot(filled=True))
         else:
             self.status_item.button().setTitle_("")
             self.status_item.button().setImage_(create_template_dot(filled=False))
-            
         if self.popover.isShown():
             self.popover_vc.refresh_data()
 
-    def restoreClipboard_(self, sender):
-        text = sender.representedObject()
-        if text:
-            set_mac_clipboard("text", text)
-            print(f"[UI] Restored from history ({len(text)} chars)")
-
-    def sendFileToDevice_(self, sender):
-        device_name = sender.representedObject()
-        if not device_name or not bonjour_manager or device_name not in bonjour_manager.discovered_devices:
-            return
-            
-        host, port = bonjour_manager.discovered_devices[device_name]
-        
-        # Open file dialog on macOS main thread
-        from AppKit import NSOpenPanel
-        panel = NSOpenPanel.openPanel()
-        panel.setCanChooseFiles_(True)
-        panel.setCanChooseDirectories_(False)
-        panel.setAllowsMultipleSelection_(False)
-        
-        if panel.runModal() == 1:  # NSModalResponseOK
-            url = panel.URL()
-            file_path = url.path()
-            if file_path:
-                threading.Thread(
-                    target=mac_send_file_to_peer, 
-                    args=(file_path, device_name, host, port), 
-                    daemon=True
-                ).start()
-
     def airdropLastFile_(self, sender):
-        global LAST_PULLED_FILE
-        if LAST_PULLED_FILE and os.path.exists(LAST_PULLED_FILE):
-            url = NSURL.fileURLWithPath_(LAST_PULLED_FILE)
+        path = LAST_RECEIVED_FILE
+        if path and os.path.exists(path):
+            self.close_popover()
             service = NSSharingService.sharingServiceNamed_(NSSharingServiceNameSendViaAirDrop)
             if service:
-                service.performWithItems_([url])
-                print(f"[AirDrop] Shared last pulled file with iOS/AirDrop: {LAST_PULLED_FILE}")
+                service.performWithItems_([NSURL.fileURLWithPath_(path)])
+                print(f"[AirDrop] Sharing {os.path.basename(path)} via AirDrop")
 
     def openNothingDrop_(self, sender):
-        print("[AppBootstrap] openNothingDrop_ called!")
-        workspace = NSWorkspace.sharedWorkspace()
-        url = NSURL.fileURLWithPath_(DROP_ZONE_MAC)
-        workspace.openURL_(url)
+        NSWorkspace.sharedWorkspace().openURL_(NSURL.fileURLWithPath_(DROP_ZONE_MAC))
 
     def connectADB_(self, sender):
-        print("[AppBootstrap] connectADB_ called!")
         threading.Thread(target=self.show_connect_dialog, daemon=True).start()
 
-    def installHelper_(self, sender):
-        threading.Thread(target=self.run_install_helper, daemon=True).start()
-
-    def run_install_helper(self):
-        local_apk_path = os.path.expanduser("~/.nothing_sync/NothingAirShare.apk")
-        
-        # 1. Check if APK exists locally
-        if not os.path.exists(local_apk_path):
-            print("[Helper Install Error] Custom NothingAirShare.apk not found at " + local_apk_path)
-            send_mac_notification(
-                "Build Required", 
-                "NothingAirShare.apk not found. Please run build_apk.sh first."
-            )
-            return
-            
-        try:
-            # 2. Install via ADB
-            send_mac_notification("Nothing AirShare", "Installing APK on Phone...")
-            print("[Helper Install] Installing custom APK on phone: " + local_apk_path)
-            
-            # Accept ADB installs bypass settings first to ensure smooth installation
-            adb("shell", "settings put global verifier_verify_adb_installs 0")
-            
-            res = adb("install", "-r", local_apk_path, timeout=300)
-            
-            if res.returncode == 0:
-                print("[Helper Install] Successfully installed custom APK on phone.")
-                send_mac_notification(
-                    "Nothing AirShare Success", 
-                    "Successfully installed! Please open 'Nothing AirShare' on your phone once to activate."
-                )
-            else:
-                error_msg = res.stderr.strip() or res.stdout.strip()
-                print("[Helper Install Error] ADB Install failed: " + error_msg)
-                send_mac_notification("Nothing AirShare Error", "Install failed: " + error_msg)
-        except Exception as e:
-            print("[Helper Install Error] Exception: " + str(e))
-            send_mac_notification("Nothing AirShare Error", "Failed to install: " + str(e))
-
+    @objc.python_method
     def show_connect_dialog(self):
-        self.performSelectorOnMainThread_withObject_waitUntilDone_(
-            "runConnectDialogOnMainThread", None, True
-        )
+        self.performSelectorOnMainThread_withObject_waitUntilDone_("runConnectDialogOnMainThread", None, True)
 
     def runConnectDialogOnMainThread(self):
-        # Close popover to prevent focus conflicts and activate app
-        if hasattr(self, 'popover') and self.popover.isShown():
-            self.popover.performClose_(None)
-            
+        self.close_popover()
         NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
-        
-        from AppKit import NSAlert, NSTextField
+
         alert = NSAlert.alloc().init()
         alert.setMessageText_("Connect or Pair ADB Wireless")
         alert.setInformativeText_(
@@ -2372,38 +3107,22 @@ class ApplicationBootstrap(NSObject):
         alert.addButtonWithTitle_("Connect")
         alert.addButtonWithTitle_("Pair Device")
         alert.addButtonWithTitle_("Cancel")
-        
-        # Pre-fill discovered address if available
-        default_address = ""
-        if bonjour_manager and bonjour_manager.discovered_devices:
-            for name, (host, port) in bonjour_manager.discovered_devices.items():
-                if "adb" in name.lower() or "connect" in name.lower():
-                    default_address = f"{host}:{port}"
-                    break
-        if not default_address:
-            config = load_config()
-            default_address = config.get("last_address", "")
-            
+
         input_field = NSTextField.alloc().initWithFrame_(((0, 0), (240, 24)))
         input_field.setPlaceholderString_("192.168.1.100:5555")
-        input_field.setStringValue_(default_address)
+        input_field.setStringValue_(load_config().get("last_address", ""))
         alert.setAccessoryView_(input_field)
-        
+
         response = alert.runModal()
         if response == 1000:  # Connect
-            address = input_field.stringValue()
+            address = str(input_field.stringValue()).strip()
             if address:
-                config = load_config()
-                config["last_address"] = address
-                save_config(config)
-                threading.Thread(target=run_adb_connect, args=(address,), daemon=True).start()
+                update_config(last_address=address)
+                threading.Thread(target=run_adb_connect_safe, args=(address,), daemon=True).start()
         elif response == 1001:  # Pair Device
-            self.performSelectorOnMainThread_withObject_waitUntilDone_(
-                "runPairDialogOnMainThread", None, False
-            )
+            self.performSelectorOnMainThread_withObject_waitUntilDone_("runPairDialogOnMainThread", None, False)
 
     def runPairDialogOnMainThread(self):
-        from AppKit import NSAlert, NSTextField, NSView
         alert = NSAlert.alloc().init()
         alert.setMessageText_("Pair Device via ADB")
         alert.setInformativeText_(
@@ -2413,75 +3132,77 @@ class ApplicationBootstrap(NSObject):
         )
         alert.addButtonWithTitle_("Pair")
         alert.addButtonWithTitle_("Cancel")
-        
+
         container = NSView.alloc().initWithFrame_(((0, 0), (280, 60)))
-        
         ip_field = NSTextField.alloc().initWithFrame_(((0, 32), (280, 24)))
         ip_field.setPlaceholderString_("Pairing IP & Port (e.g. 192.168.x.x:4XXXX)")
-        
-        # Pre-fill discovered IP
-        default_ip = ""
-        if bonjour_manager and bonjour_manager.discovered_devices:
-            for name, (host, port) in bonjour_manager.discovered_devices.items():
-                if "adb" in name.lower() or "connect" in name.lower():
-                    default_ip = f"{host}:"
-                    break
-        if not default_ip:
-            config = load_config()
-            last_addr = config.get("last_address", "")
-            if last_addr and ":" in last_addr:
-                default_ip = f"{last_addr.split(':')[0]}:"
-        ip_field.setStringValue_(default_ip)
-        
+        last_addr = load_config().get("last_address", "")
+        ip_field.setStringValue_(f"{last_addr.split(':')[0]}:" if ":" in last_addr else "")
         code_field = NSTextField.alloc().initWithFrame_(((0, 0), (140, 24)))
         code_field.setPlaceholderString_("Pairing Code")
-        
         container.addSubview_(ip_field)
         container.addSubview_(code_field)
         alert.setAccessoryView_(container)
-        
-        response = alert.runModal()
-        if response == 1000:  # Pair
-            address = ip_field.stringValue()
-            code = code_field.stringValue()
+
+        if alert.runModal() == 1000:  # Pair
+            address = str(ip_field.stringValue()).strip()
+            code = str(code_field.stringValue()).strip()
             if address and code:
                 threading.Thread(target=self.run_adb_pair_bg, args=(address, code), daemon=True).start()
 
+    @objc.python_method
     def run_adb_pair_bg(self, address, code):
-        print(f"[ADB] Pairing with {address}...")
         send_mac_notification("Nothing AirShare", f"Pairing with {address}...")
         success, out = run_adb_pair(address, code)
+        print(f"[ADB] Pairing {'succeeded' if success else 'failed'}: {out[:300]}")
         if success:
-            print(f"[ADB] Pairing success: {out}")
             send_mac_notification("Nothing AirShare Success", "Devices successfully paired! You can now Connect.")
         else:
-            print(f"[ADB] Pairing failed: {out}")
-            self.performSelectorOnMainThread_withObject_waitUntilDone_(
-                "showPairError:", f"Pairing failed:\n{out}", False
-            )
+            self.performSelectorOnMainThread_withObject_waitUntilDone_("showPairError:", f"Pairing failed:\n{out}", False)
 
     def showPairError_(self, message):
-        from AppKit import NSAlert
-        alert = NSAlert.alloc().init()
-        alert.setMessageText_("Pairing Failed")
-        alert.setInformativeText_(message)
-        alert.addButtonWithTitle_("OK")
-        alert.runModal()
+        show_info_alert("Pairing Failed", message)
 
     def quitApp_(self, sender):
-        print("[AppBootstrap] quitApp_ called!")
         NSApplication.sharedApplication().terminate_(None)
 
+
+# Helper to create styled template images for status bar (drawn once, then reused)
+_dot_images = {}
+
+
+def create_template_dot(filled=True):
+    if filled in _dot_images:
+        return _dot_images[filled]
+    img = NSImage.alloc().initWithSize_((16, 16))
+    img.setTemplate_(True)
+    img.lockFocus()
+    NSColor.blackColor().set()
+    path = NSBezierPath.bezierPathWithOvalInRect_(((4, 4), (8, 8)))
+    if filled:
+        path.fill()
+    else:
+        path.setLineWidth_(1.5)
+        path.stroke()
+    img.unlockFocus()
+    _dot_images[filled] = img
+    return img
+
+
 class RotatingLog:
-    """stdout/stderr replacement for the bundled .app, which has no console (all
-    print() output used to vanish). Timestamps lines and keeps one backup."""
+    """stdout/stderr replacement for the bundled .app, which has no console.
+    Timestamps lines and keeps one backup."""
 
     def __init__(self, path, max_bytes):
         self.path = path
         self.max_bytes = max_bytes
         self.lock = threading.Lock()
         self.at_line_start = True
-        self.f = open(path, "a", encoding="utf-8", errors="replace")
+        self.f = self._open()
+
+    def _open(self):
+        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        return os.fdopen(fd, "a", encoding="utf-8", errors="replace")
 
     def write(self, text):
         with self.lock:
@@ -2493,7 +3214,7 @@ class RotatingLog:
             if self.at_line_start and self.f.tell() > self.max_bytes:
                 self.f.close()
                 os.replace(self.path, self.path + ".1")
-                self.f = open(self.path, "a", encoding="utf-8", errors="replace")
+                self.f = self._open()
         return len(text)
 
     def flush(self):
@@ -2515,6 +3236,7 @@ def setup_logging():
 
 _instance_lock_file = None
 
+
 def acquire_single_instance_lock():
     """Refuse to start a second copy (e.g. the .app plus the legacy launchd agent):
     two daemons fight over port 53317 and keep restarting each other's adb server."""
@@ -2535,6 +3257,9 @@ def main():
         send_mac_notification("Nothing AirShare", "Already running — look for the dot in your menu bar.", wait=True)
         return
 
+    secure_private_files()
+    get_pin()  # make sure a pairing PIN exists before the server starts
+
     # Disable ADB's built-in mDNS to prevent duplicate device connections
     os.environ["ADB_MDNS"] = "0"
     adb("kill-server", device=False, timeout=10)
@@ -2542,12 +3267,12 @@ def main():
         print("[ADB Init Warning] Failed to restart ADB server")
 
     app = NSApplication.sharedApplication()
-    # Set as accessory app (menu bar only, no Dock icon, no main window)
-    from AppKit import NSApplicationActivationPolicyAccessory
+    # Menu bar only: no Dock icon, no main window
     app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
     delegate = ApplicationBootstrap.alloc().init()
     app.setDelegate_(delegate)
     app.run()
+
 
 if __name__ == "__main__":
     main()
