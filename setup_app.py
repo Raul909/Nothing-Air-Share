@@ -9,8 +9,8 @@ OPTIONS = {
         'CFBundleName': 'Nothing AirShare',
         'CFBundleDisplayName': 'Nothing AirShare',
         'CFBundleIdentifier': "com.nothing.airshare.mac",
-        'CFBundleVersion': "2.10.0",
-        'CFBundleShortVersionString': "2.10.0",
+        'CFBundleVersion': "2.11.0",
+        'CFBundleShortVersionString': "2.11.0",
     }
 }
 

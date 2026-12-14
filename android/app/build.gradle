@@ -11,8 +11,8 @@ android {
         applicationId "com.nothing.airshare"
         minSdk 26
         targetSdk 34
-        versionCode 5
-        versionName "2.10.0"
+        versionCode 6
+        versionName "2.11.0"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -40,4 +40,8 @@ dependencies {
     implementation 'androidx.appcompat:appcompat:1.6.1'
     implementation 'com.google.android.material:material:1.10.0'
     implementation 'androidx.constraintlayout:constraintlayout:2.1.4'
+
+    // Protocol tests run on the JVM; org.json replaces android.jar's stub there.
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20180813'
 }

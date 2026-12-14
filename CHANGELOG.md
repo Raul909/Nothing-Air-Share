@@ -3,6 +3,118 @@
 All notable changes to **Nothing AirShare**. The newest build is always on the
 [Releases page](https://github.com/Raul909/Nothing-Air-Share/releases/latest).
 
+## v2.11.0 — Paired & Encrypted, Reliable Sync Everywhere
+
+> **Update both sides:** v2.11 speaks a new encrypted protocol (see
+> [PROTOCOL.md](PROTOCOL.md)). Install the new APK *and* re-run
+> `setup_mac.command`; each side tells you if the other is still on an old
+> version. Phones connected over ADB are paired automatically; otherwise enter
+> the PIN from the Mac's **🔑 PIN** button in the phone's Settings.
+
+**Security**
+- The Wi-Fi link was unauthenticated: any device on the same network could
+  connect to port 53317 and receive every clipboard copy from the Mac, replace
+  the Mac clipboard, move the mouse and press keys, or impersonate the Mac to
+  receive the phone's clipboard. Every connection now starts with a SPAKE2
+  handshake keyed by the pairing PIN — the PIN never crosses the network and a
+  recorded or spoofed handshake can't be used to guess it offline — and all
+  traffic, session and file transfers, is encrypted and authenticated with
+  AES-256-GCM
+- New installs get a random 6-digit pairing PIN instead of the shared default
+  `1234`; the Mac pushes it to the phone over ADB; **🔑 PIN** in the menu shows
+  or changes it (previously only editable in `config.json`)
+- Wrong-PIN attempts lock the sender out with increasing delays and the Mac
+  shows who tried; handshakes must finish within 10 s and connections per
+  address are capped, so a misbehaving device can't tie up the server
+- A file shared to AirShare by another app can't point into AirShare's own
+  private storage
+- Copies marked secret by password managers (macOS `ConcealedType`/`TransientType`,
+  Android's `IS_SENSITIVE`) are never synced or saved to history
+- `~/.nothing_sync` (PIN, clipboard history, log) is now readable only by you
+- Clipboard text is no longer written to the phone's system log
+
+**Clipboard**
+- Phone → Mac sync works in the background again: Android 10+ blocks background
+  clipboard reads for apps and `cmd clipboard` doesn't exist on stock Android,
+  so over ADB the Mac now runs a small helper from the APK as the shell user
+- Without ADB: **Send clipboard** on the notification, **Send to Mac** in the
+  text-selection menu, or simply opening the app sends what you copied
+- A copy made while the other device was away — or lost with a dropping
+  connection — is delivered when it comes back (within 5 minutes): clips are
+  acknowledged and re-sent until they are, unless the other side has copied
+  something newer since
+- Whatever was on the Mac's clipboard when the app started no longer overwrites
+  a newer clip on the phone
+- Rapid copies could bounce an older value back over the second link (Wi-Fi +
+  ADB); echoes and duplicates are now dropped by content
+- Copying text over ~100 KB no longer drops the session; both sides share a
+  1 MB limit
+- ADB path: text with backslashes (`\n`, Windows paths…) is no longer mangled
+- Mac → phone images work over Wi-Fi too and go straight onto the phone's
+  clipboard, ready to paste
+- The phone's **Clipboard Sync** switch now applies to the ADB path as well
+- Restoring a history item no longer sends it twice
+
+**Files**
+- Transfers are verified with SHA-256 and acknowledged: the sender reports
+  success only once the receiver has stored the file; a file that grows or
+  shrinks mid-transfer is rejected instead of saved truncated
+- Phone → Mac over ADB: the phone's copy is deleted only after the Mac has
+  saved it (it used to be deleted first), sizes are verified, failed pulls are
+  retried and concurrent pulls of the same file can't collide
+- Mac → phone over ADB no longer overwrites a same-named file and the result
+  shows up in Files/Photos right away
+- Files from the phone are routed to Pictures / Documents / NothingDrop the
+  same way over Wi-Fi as over ADB
+- Wi-Fi transfers to the Mac used a System Events dialog that the app isn't
+  allowed to show, so they could be declined without any prompt; it's now a
+  native dialog
+- Transfers to the phone were declined whenever the app wasn't open; you now
+  get an Accept/Decline notification
+- Fallbacks everywhere: the session also runs through the ADB tunnel when Wi-Fi
+  blocks device-to-device traffic; Mac → phone tries ADB, then Wi-Fi, then waits
+  in an outbox; phone → Mac tries ADB, then Wi-Fi, then waits in a queue
+- A queued file is only dropped once saved or explicitly declined — a prompt
+  nobody answered on the Mac keeps it queued; every file of a multi-file share
+  is opened right away, so later ones aren't lost if you leave the app
+- ADB is only used for "the phone" when it's the same device as the Wi-Fi
+  session (an emulator or tablet on ADB no longer receives your files)
+- Sharing a file and rotating the phone no longer sends it twice; files saved
+  into `~/NothingDrop` via rename (atomic saves) are picked up too
+
+**Mac**
+- Media keys from the phone never worked (the event type was 8, `NX_MOUSEENTERED`,
+  instead of 14, `NX_SYSDEFINED`)
+- Double-tap-and-drag now really drags (dragged events while the button is
+  down), two taps make a real double-click, the pointer stays on screen and a
+  drag is released if the phone disconnects
+- **Send File** next to a nearby device did nothing (it raised an error)
+- Focus → phone DND: the ADB command didn't exist (`set_dnd` is right, and
+  Priority mode keeps alarms working), the phone ignored it over Wi-Fi, and the
+  app switched the phone's DND off at every launch; phone DND changes are no
+  longer echoed back as notifications
+- `config.json` is written atomically with a backup (a crash used to reset the
+  PIN); a corrupted history database is replaced instead of disabling history
+- Non-ASCII file names over ADB no longer crash the event stream
+- **AirDrop Last** button (forward the last received file to an iPhone),
+  connection details (Wi-Fi / ADB) in the popover, multi-file **Send Files**,
+  working card hover, quicker recovery after sleep, clean shutdown
+
+**Android**
+- Clear status everywhere: **CONNECTED** (Wi-Fi/ADB), **NOT PAIRED**,
+  **WRONG PIN**, **UPDATE MAC APP** — on the dashboard and the notification
+- Connection-state race fixed (the UI could say "Connected" after a stop);
+  malformed messages no longer drop the session; discovery restarts when Wi-Fi
+  returns (it used to stay broken if it failed once)
+- Find Phone rings at full alarm volume and restores it afterwards
+- **Focus / Do Not Disturb Sync** setting; phone DND changes are reported to
+  the Mac
+
+**Development**
+- Protocol spec (`PROTOCOL.md`) with matching test vectors on both sides;
+  Python tests (`python3 -m unittest discover tests`) and JVM tests including a
+  live Kotlin ↔ Python interop test
+
 ## v2.10.0 — Security, Stability & Performance Overhaul
 
 > **Update both sides:** install the new APK on your phone *and* re-run
