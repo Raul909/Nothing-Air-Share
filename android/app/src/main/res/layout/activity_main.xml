@@ -804,7 +804,7 @@
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="Security PIN (required for connection):"
+                            android:text="Pairing PIN (shown under PIN in your Mac's menu bar — set automatically over ADB):"
                             android:textColor="@color/text_secondary"
                             android:textSize="12sp"
                             android:fontFamily="@font/letteramono"
@@ -819,7 +819,7 @@
                             android:textSize="14sp"
                             android:fontFamily="@font/letteramono"
                             android:paddingHorizontal="16dp"
-                            android:hint="e.g. 1234"
+                            android:hint="6-digit PIN from your Mac"
                             android:textColorHint="@color/text_tertiary"
                             android:layout_marginTop="6dp"
                             android:inputType="numberPassword" />
@@ -1010,6 +1010,17 @@
                             android:layout_width="match_parent"
                             android:layout_height="48dp"
                             android:text="Find My Phone (Ring)"
+                            android:textColor="@color/foreground"
+                            android:fontFamily="@font/letteramono"
+                            android:checked="true"
+                            android:thumbTint="@color/foreground"
+                            android:trackTint="@color/nothing_red_tint" />
+
+                        <androidx.appcompat.widget.SwitchCompat
+                            android:id="@+id/switchDndSync"
+                            android:layout_width="match_parent"
+                            android:layout_height="48dp"
+                            android:text="Focus / Do Not Disturb Sync"
                             android:textColor="@color/foreground"
                             android:fontFamily="@font/letteramono"
                             android:checked="true"
