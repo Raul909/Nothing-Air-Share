@@ -57,7 +57,7 @@ for p in ["/opt/homebrew/bin", "/usr/local/bin"]:
         os.environ["PATH"] = f"{p}:{os.environ.get('PATH', '')}"
 
 # ── Configuration ───────────────────────────────────────────────────────────
-APP_VERSION = "2.11.0"
+APP_VERSION = "2.12.0"
 DROP_ZONE_MAC = os.path.expanduser("~/NothingDrop")
 PICTURES_DROP = os.path.expanduser("~/Pictures/NothingDrop")
 DOCUMENTS_DROP = os.path.expanduser("~/Documents/NothingDrop")
