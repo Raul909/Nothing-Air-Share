@@ -1,0 +1,9 @@
+# Mac app runtime and build tools, pinned so every build bundles the same code.
+# mac/build.sh installs them into .venv.
+pyobjc-framework-Cocoa==13.1
+pyobjc-framework-Quartz==13.1
+pyobjc-framework-ApplicationServices==13.1
+watchdog==7.1.1
+cryptography==51.0.1
+pyinstaller==6.22.3
+dmgbuild==2.0.0
