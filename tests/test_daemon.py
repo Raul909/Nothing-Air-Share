@@ -539,6 +539,11 @@ class ConfigTests(DaemonTestCase):
 
 
 class MacSetupTests(DaemonTestCase):
+    def test_never_listens_on_the_localsend_port(self):
+        ours = {u.LAN_PORT, u.ADB_REVERSE_PORT, *u.LAN_PORT_FALLBACKS}
+        self.assertNotIn(u.LOCALSEND_PORT, ours)
+        self.assertEqual(u.LOCALSEND_PORT, 53317)
+
     def test_port_taken_by_another_app_uses_a_fallback(self):
         blocker = socket.socket()
         blocker.bind(("0.0.0.0", 0))

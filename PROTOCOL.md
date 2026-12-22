@@ -123,8 +123,9 @@ answered the prompt) keeps it queued.
 
 When wireless/USB ADB is connected the Mac also:
 
-- runs `adb reverse tcp:53319 tcp:53317`, so the phone can reach the session
-  through `127.0.0.1:53319` when Wi-Fi peer-to-peer traffic is blocked;
+- runs `adb reverse tcp:53319 tcp:<port>` (the Mac's listening port, 53340 by
+  default), so the phone can reach the session through `127.0.0.1:53319` when
+  Wi-Fi peer-to-peer traffic is blocked;
 - pushes its PIN to the app (`airshare.set_pin` broadcast — only the ADB shell
   can send it), so pairing is automatic; reads the app's install id from
   `files/.device_id` to know whether ADB reaches the same phone as the session;

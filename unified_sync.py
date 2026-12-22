@@ -76,11 +76,14 @@ LOG_MAX_BYTES = 2 * 1024 * 1024
 # The Mac listens here for the phone's persistent session and for file
 # transfers. Every connection is authenticated with the pairing PIN and
 # encrypted (airshare_proto / PROTOCOL.md).
-LAN_PORT = 53317
-# Other apps may hold LAN_PORT (LocalSend uses 53317 too). The server then takes
-# the first free port here and advertises it over Bonjour and the ADB tunnel;
-# the phone connects to whatever port those give it.
-LAN_PORT_FALLBACKS = range(53327, 53337)
+LAN_PORT = 53340
+# LocalSend's port: AirShare used it until v2.11 and never listens there now, so
+# the two apps can run side by side.
+LOCALSEND_PORT = 53317
+# If another app holds LAN_PORT, the server takes the first free port here and
+# advertises it over Bonjour and the ADB tunnel; the phone connects to whatever
+# port those give it.
+LAN_PORT_FALLBACKS = range(53341, 53351)
 lan_port = LAN_PORT  # the port actually listening
 # `adb reverse tcp:ADB_REVERSE_PORT tcp:<lan_port>` lets the phone reach the same
 # server through 127.0.0.1 when Wi-Fi blocks device-to-device traffic.
@@ -3457,7 +3460,7 @@ _instance_lock_file = None
 
 def acquire_single_instance_lock():
     """Refuse to start a second copy (e.g. the .app plus the legacy launchd agent):
-    two daemons fight over port 53317 and keep restarting each other's adb server."""
+    two daemons fight over the AirShare port and keep restarting each other's adb server."""
     global _instance_lock_file
     try:
         _instance_lock_file = open(os.path.join(CONFIG_DIR, "daemon.lock"), "w")
