@@ -5,9 +5,9 @@
     <string name="status_active">SHARING ACTIVE</string>
     <string name="status_ready">Ready for transfers and clipboard sync</string>
     <string name="card_send_files">SEND FILES</string>
-    <string name="card_send_files_desc">Share files and URLs between devices</string>
+    <string name="card_send_files_desc">Send photos and files to your Mac</string>
     <string name="card_clipboard">CLIPBOARD SYNC</string>
-    <string name="card_clipboard_desc">Share clipboard content</string>
+    <string name="card_clipboard_desc">Copy on one, paste on the other</string>
     <string name="card_remote_input">REMOTE INPUT</string>
     <string name="card_remote_input_desc">Use phone as trackpad</string>
     <string name="card_media">MEDIA REMOTE</string>
@@ -20,7 +20,12 @@
     <string name="hint_clipboard">Type text to sync…</string>
     <string name="btn_copy">COPY TO SYNC</string>
     <string name="btn_paste">PASTE LAST</string>
-    <string name="trackpad_instructions">Move a finger on the screen to move the mouse cursor. Tap for a click. Use two fingers to scroll. Long press to drag and drop.</string>
+    <string name="trackpad_instructions">Move one finger to move the pointer. Tap to click, tap with two fingers to right-click, and drag with two fingers to scroll. Tap twice and keep your finger down to drag.</string>
     <string name="footer_text">CONNECTED OVER LOCAL WI-FI / ADB</string>
     <string name="media_awaiting">Awaiting media session…</string>
+    <string name="text_size">TEXT SIZE</string>
+    <string name="text_size_hint">Changes apply right away and add to your phone\'s own font size. Easy-to-read swaps the dot-matrix lettering for a plain typeface and makes grey text darker.</string>
+    <string name="easy_font">Easy-to-read font</string>
+    <string name="text_smaller">Smaller text</string>
+    <string name="text_larger">Larger text</string>
 </resources>

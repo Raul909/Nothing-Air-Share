@@ -13,6 +13,7 @@
     <color name="text_secondary">#666666</color>
     <color name="text_tertiary">#888888</color>
     <color name="text_muted">#AAAAAA</color>
+    <color name="text_readable">#3A3A3A</color> <!-- Easy-to-read: replaces the faint greys -->
     <color name="divider">#E0E0DF</color>
     <color name="drawer_bg">#F2F2F0</color>
     <color name="status_green">#4CAF50</color>

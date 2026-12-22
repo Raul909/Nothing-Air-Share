@@ -17,6 +17,10 @@ object Prefs {
     const val KEY_MAC_IP = "mac_ip"
     const val KEY_MAC_PORT = "mac_port"
     const val KEY_LOCAL_PORT = "local_port"
+    const val KEY_TEXT_SIZE = "pref_text_size"
+    const val KEY_EASY_FONT = "pref_easy_font"
+    const val KEY_THEME = "pref_theme"
+    private const val KEY_OLD_FONT_SIZE = "pref_font_size"  // small/medium/large, before v2.12
     private const val KEY_DEVICE_ID = "device_id"
 
     /** The Mac serves the session and file transfers on this port. */
@@ -34,6 +38,21 @@ object Prefs {
     fun dndSync(ctx: Context) = of(ctx).getBoolean(KEY_DND_SYNC, true)
     fun findPhone(ctx: Context) = of(ctx).getBoolean(KEY_FIND_PHONE, true)
     fun localPort(ctx: Context) = of(ctx).getInt(KEY_LOCAL_PORT, MAC_PORT)
+
+    /** Index into [TextScale.STEPS]; carries over the old three-way Font Size. */
+    fun textSizeStep(ctx: Context): Int {
+        val prefs = of(ctx)
+        val step = if (prefs.contains(KEY_TEXT_SIZE)) {
+            prefs.getInt(KEY_TEXT_SIZE, TextScale.DEFAULT_STEP)
+        } else when (prefs.getString(KEY_OLD_FONT_SIZE, null)) {
+            "small" -> 0
+            "large" -> 2
+            else -> TextScale.DEFAULT_STEP
+        }
+        return step.coerceIn(0, TextScale.STEPS.lastIndex)
+    }
+
+    fun easyFont(ctx: Context) = of(ctx).getBoolean(KEY_EASY_FONT, false)
 
     /** Settings → Manual Mac IP, for networks that block discovery. */
     fun manualMac(ctx: Context): Pair<String, Int>? {
