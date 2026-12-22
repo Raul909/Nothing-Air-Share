@@ -17,13 +17,16 @@ import shlex
 import shutil
 import socket
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.request
 import uuid
+import zipfile
 
 from AppKit import (
     NSApplication, NSStatusBar, NSMenu,
@@ -54,7 +57,7 @@ for p in ["/opt/homebrew/bin", "/usr/local/bin"]:
         os.environ["PATH"] = f"{p}:{os.environ.get('PATH', '')}"
 
 # ── Configuration ───────────────────────────────────────────────────────────
-APP_VERSION = "2.11.0"
+APP_VERSION = "2.12.0"
 DROP_ZONE_MAC = os.path.expanduser("~/NothingDrop")
 PICTURES_DROP = os.path.expanduser("~/Pictures/NothingDrop")
 DOCUMENTS_DROP = os.path.expanduser("~/Documents/NothingDrop")
@@ -73,8 +76,16 @@ LOG_MAX_BYTES = 2 * 1024 * 1024
 # The Mac listens here for the phone's persistent session and for file
 # transfers. Every connection is authenticated with the pairing PIN and
 # encrypted (airshare_proto / PROTOCOL.md).
-LAN_PORT = 53317
-# `adb reverse tcp:ADB_REVERSE_PORT tcp:LAN_PORT` lets the phone reach the same
+LAN_PORT = 53340
+# LocalSend's port: AirShare used it until v2.11 and never listens there now, so
+# the two apps can run side by side.
+LOCALSEND_PORT = 53317
+# If another app holds LAN_PORT, the server takes the first free port here and
+# advertises it over Bonjour and the ADB tunnel; the phone connects to whatever
+# port those give it.
+LAN_PORT_FALLBACKS = range(53341, 53351)
+lan_port = LAN_PORT  # the port actually listening
+# `adb reverse tcp:ADB_REVERSE_PORT tcp:<lan_port>` lets the phone reach the same
 # server through 127.0.0.1 when Wi-Fi blocks device-to-device traffic.
 ADB_REVERSE_PORT = 53319
 HEARTBEAT_INTERVAL = 15.0   # seconds between pings on an idle session
@@ -463,14 +474,138 @@ def simulate_media_key(key):
 
 
 # ── ADB ─────────────────────────────────────────────────────────────────────
+# adb isn't bundled with the app (Google's platform-tools licence doesn't allow
+# redistributing it). It is used from Homebrew or Android Studio when present,
+# otherwise downloaded from Google on request (Connect ADB) into ADB_HOME.
+# Without it everything still works over Wi-Fi.
+ADB_HOME = os.path.join(CONFIG_DIR, "platform-tools")
+ADB_DOWNLOAD_URL = "https://dl.google.com/android/repository/platform-tools-latest-darwin.zip"
+ADB_DOWNLOAD_MAX_BYTES = 200 * 1024 * 1024
+# The download is used only if Apple's code signing says Google built it.
+GOOGLE_CODE_REQUIREMENT = 'anchor apple generic and certificate leaf[subject.OU] = "EQHXZ8M8AV"'
+ADB_BIN = None
+_adb_missing_reported = False
+adb_download_lock = threading.Lock()
+
+
+def find_adb():
+    """The user's own adb first (Homebrew, Android Studio, PATH), then ours."""
+    candidates = ["/opt/homebrew/bin/adb", "/usr/local/bin/adb",
+                  os.path.expanduser("~/Library/Android/sdk/platform-tools/adb"),
+                  shutil.which("adb"), os.path.join(ADB_HOME, "adb")]
+    for path in candidates:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def adb_available():
+    global ADB_BIN
+    if not (ADB_BIN and os.access(ADB_BIN, os.X_OK)):
+        ADB_BIN = find_adb()
+    return ADB_BIN is not None
+
+
+def restart_adb_server():
+    # Started without its own mDNS, which made duplicate device entries.
+    os.environ["ADB_MDNS"] = "0"
+    adb("kill-server", device=False, timeout=10)
+    if adb("start-server", device=False, timeout=20).returncode != 0:
+        print("[ADB Init Warning] Failed to restart ADB server")
+
+
+def _extract_platform_tools(zip_path, dest):
+    """Unpack platform-tools/ from Google's zip into dest, keeping exec bits and
+    refusing anything that would land outside it."""
+    root = os.path.realpath(dest)
+    with zipfile.ZipFile(zip_path) as zf:
+        for info in zf.infolist():
+            name = info.filename
+            parts = name.split("/")
+            if not name.startswith("platform-tools/") or ".." in parts or name.startswith("/"):
+                continue
+            target = os.path.realpath(os.path.join(dest, name))
+            if not target.startswith(root + os.sep):
+                continue
+            mode = (info.external_attr >> 16) & 0o177777
+            if stat.S_ISLNK(mode):
+                continue
+            if info.is_dir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with zf.open(info) as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+            os.chmod(target, 0o755 if mode & 0o111 else 0o644)
+
+
+def download_adb():
+    """Fetch Google's Android platform tools into ADB_HOME. Returns (ok, message)."""
+    global ADB_BIN
+    if not adb_download_lock.acquire(blocking=False):
+        return False, "A download is already running."
+    work = tempfile.mkdtemp(prefix="adb-download-", dir=CONFIG_DIR)
+    try:
+        zip_path = os.path.join(work, "platform-tools.zip")
+        req = urllib.request.Request(ADB_DOWNLOAD_URL, headers={"User-Agent": f"NothingAirShare/{APP_VERSION}"})
+        size = 0
+        with urllib.request.urlopen(req, timeout=60) as resp, open(zip_path, "wb") as out:
+            while True:
+                chunk = resp.read(1 << 16)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > ADB_DOWNLOAD_MAX_BYTES:
+                    return False, "The download was unexpectedly large and was discarded."
+                out.write(chunk)
+        staging = os.path.join(work, "unpacked")
+        _extract_platform_tools(zip_path, staging)
+        new_home = os.path.join(staging, "platform-tools")
+        new_adb = os.path.join(new_home, "adb")
+        if not os.path.isfile(new_adb):
+            return False, "The download didn't contain adb."
+        check = subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "-R=" + GOOGLE_CODE_REQUIREMENT, new_adb],
+                               capture_output=True, text=True, timeout=30)
+        if check.returncode != 0:
+            print(f"[ADB] Downloaded adb failed the signature check: {check.stderr.strip()[:300]}")
+            return False, "The downloaded adb isn't signed by Google, so it wasn't installed."
+        version = subprocess.run([new_adb, "version"], capture_output=True, text=True, timeout=20)
+        if version.returncode != 0:
+            return False, "The downloaded adb doesn't run on this Mac."
+        old = os.path.join(work, "previous")
+        if os.path.exists(ADB_HOME):
+            os.rename(ADB_HOME, old)
+        os.rename(new_home, ADB_HOME)
+        ADB_BIN = None
+        adb_available()
+        print(f"[ADB] Installed {version.stdout.splitlines()[1] if len(version.stdout.splitlines()) > 1 else 'adb'} to {ADB_HOME}")
+        restart_adb_server()
+        return True, "ADB is ready."
+    except Exception as e:
+        print(f"[ADB] Download failed: {e}")
+        return False, f"Couldn't download ADB: {e}"
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        adb_download_lock.release()
+
+
 def adb(*args, timeout=15, text=True, device=True, input=None):
     """Run an adb command with a timeout so a wedged adb server can't hang a
-    worker thread forever. Never raises; a timeout returns returncode 124."""
-    cmd = ["adb"]
+    worker thread forever. Never raises; a timeout returns returncode 124, and
+    a missing adb returns 127."""
+    global _adb_missing_reported, ADB_BIN
+    empty = "" if text else b""
+    if not adb_available():
+        if not _adb_missing_reported:
+            _adb_missing_reported = True
+            print("[ADB] adb isn't installed; using Wi-Fi only (menu → Connect ADB can download it)")
+        return subprocess.CompletedProcess(["adb", *map(str, args)], 127, empty,
+                                           "adb not installed" if text else b"adb not installed")
+    _adb_missing_reported = False
+    cmd = [ADB_BIN]
     if device and ADB_SERIAL:
         cmd += ["-s", ADB_SERIAL]
     cmd += [str(a) for a in args]
-    empty = "" if text else b""
     # Explicit UTF-8: the bundled app has no locale, and non-ASCII file names
     # used to raise UnicodeDecodeError and kill the calling thread.
     kwargs = {"encoding": "utf-8", "errors": "replace"} if text else {}
@@ -481,6 +616,7 @@ def adb(*args, timeout=15, text=True, device=True, input=None):
         return subprocess.CompletedProcess(cmd, 124, empty, "timeout" if text else b"timeout")
     except OSError as e:
         print(f"[ADB] Failed to run adb: {e}")
+        ADB_BIN = None  # look for it again next time
         return subprocess.CompletedProcess(cmd, 127, empty, str(e) if text else str(e).encode())
 
 
@@ -671,16 +807,20 @@ class BonjourManager(NSObject):
             self.services_resolving = []
         return self
 
-    def start(self):
-        # 1. Advertise this Mac. The phone looks for "Mac" in the name (older
-        #    apps) or role=mac in the TXT record.
+    def publishOnPort_(self, port):
+        """Advertise this Mac (on the main thread, once the server is bound).
+        The phone looks for "Mac" in the name (older apps) or role=mac in TXT."""
+        if self.service:
+            self.service.stop()
         self.service = NSNetService.alloc().initWithDomain_type_name_port_(
-            "local.", "_nothing-share._tcp.", "Mac Nothing Share", LAN_PORT)
+            "local.", "_nothing-share._tcp.", "Mac Nothing Share", int(port))
         self.service.setTXTRecordData_(NSNetService.dataFromTXTRecordDictionary_(
             {"role": b"mac", "proto": b"2", "name": MAC_NAME.encode("utf-8")[:60]}))
         self.service.setDelegate_(self)
         self.service.publish()
 
+    def start(self):
+        # 1. This Mac is advertised by publishOnPort_ when the server is up.
         # 2. Browse for phones (and other Macs)
         self.browser = NSNetServiceBrowser.alloc().init()
         self.browser.setDelegate_(self)
@@ -949,23 +1089,70 @@ def _release_address(ip):
             _per_address.pop(ip, None)
 
 
-def mac_tcp_server_loop():
-    # Keep retrying the bind: right after a relaunch the previous instance may
-    # still hold the port for a few seconds.
+def _listen_on(port):
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        server.bind(('0.0.0.0', port))
+        server.listen(16)
+        return server
+    except OSError:
+        server.close()
+        raise
+
+
+def port_owner(port):
+    """Name of the app listening on a TCP port, for the "port in use" notice."""
+    try:
+        res = subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fc"],
+                             capture_output=True, text=True, timeout=5)
+        names = [line[1:] for line in res.stdout.splitlines() if line.startswith("c")]
+        return names[0] if names else None
+    except Exception:
+        return None
+
+
+def bind_lan_server(sleep=time.sleep):
+    """Listen on LAN_PORT, or on a fallback port when another app holds it.
+    LAN_PORT is retried for a few seconds first: right after a relaunch the
+    previous instance may still be letting go of it."""
+    global lan_port
     backoff = 1
+    attempt = 0
     while True:
-        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        attempt += 1
         try:
-            server.bind(('0.0.0.0', LAN_PORT))
-            server.listen(16)
-            break
+            server = _listen_on(LAN_PORT)
+            lan_port = LAN_PORT
+            return server
         except OSError as e:
-            server.close()
-            print(f"[TCP Server] Bind failed ({e}); retrying in {backoff}s")
-            time.sleep(backoff)
-            backoff = min(backoff * 2, 30)
-    print(f"[TCP Server] Listening for sessions and transfers on port {LAN_PORT}")
+            error = e
+        if attempt >= 3:
+            for port in LAN_PORT_FALLBACKS:
+                try:
+                    server = _listen_on(port)
+                except OSError:
+                    continue
+                lan_port = port
+                owner = port_owner(LAN_PORT) or "Another app"
+                print(f"[TCP Server] Port {LAN_PORT} is taken ({owner}); using port {port}")
+                send_mac_notification(
+                    "Nothing AirShare",
+                    f"{owner} is using port {LAN_PORT}, so AirShare uses port {port}. Your phone finds it "
+                    f"automatically; with a Manual Mac IP, set the phone's Mac Command Port to {port}.")
+                return server
+        print(f"[TCP Server] Bind failed ({error}); retrying in {backoff}s")
+        sleep(backoff)
+        backoff = min(backoff * 2, 30)
+
+
+def mac_tcp_server_loop():
+    server = bind_lan_server()
+    print(f"[TCP Server] Listening for sessions and transfers on port {lan_port}")
+    if bonjour_manager:
+        bonjour_manager.performSelectorOnMainThread_withObject_waitUntilDone_("publishOnPort:", lan_port, False)
+    if ADB_SERIAL:  # a tunnel set up before the bind points at the old port
+        adb("reverse", f"tcp:{ADB_REVERSE_PORT}", f"tcp:{lan_port}")
 
     while True:
         try:
@@ -2110,7 +2297,7 @@ def run_adb_connect(address):
     print(f"[ADB] Result: {out}")
     if "connected to" in out or "already connected to" in out:
         update_config(last_address=address)
-        adb("-s", address, "reverse", f"tcp:{ADB_REVERSE_PORT}", f"tcp:{LAN_PORT}", device=False)
+        adb("-s", address, "reverse", f"tcp:{ADB_REVERSE_PORT}", f"tcp:{lan_port}", device=False)
 
 
 def run_adb_connect_safe(address):
@@ -2131,7 +2318,9 @@ def run_adb_connect_safe(address):
 def run_adb_pair(address, code):
     print(f"[ADB] Attempting to pair with: {address}")
     try:
-        proc = subprocess.Popen(["adb", "pair", address], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        if not adb_available():
+            return False, "adb isn't installed."
+        proc = subprocess.Popen([ADB_BIN, "pair", address], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
     except OSError as e:
         return False, str(e)
@@ -2234,7 +2423,7 @@ def start_adb_stream(serial, apk_path):
         encoded = base64.b64encode(LEGACY_SHELL_SCRIPT.encode("utf-8")).decode("ascii")
         command = f"echo {encoded} | base64 -d | sh"
         kind = "script"
-    proc = subprocess.Popen(["adb", "-s", serial, "shell", command],
+    proc = subprocess.Popen([ADB_BIN or "adb", "-s", serial, "shell", command],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             encoding="utf-8", errors="replace", bufsize=1)
     return AdbBridge(proc, kind)
@@ -2315,7 +2504,7 @@ def android_event_monitor():
                 print(f"[ADB] Using device {serial}")
             ADB_SERIAL = serial
             reconnect_attempts = 0
-            adb("reverse", f"tcp:{ADB_REVERSE_PORT}", f"tcp:{LAN_PORT}")
+            adb("reverse", f"tcp:{ADB_REVERSE_PORT}", f"tcp:{lan_port}")
             if app_delegate and not has_live_session():
                 model_res = adb("shell", "getprop ro.product.model", timeout=5)
                 model = model_res.stdout.strip() if model_res.returncode == 0 else ""
@@ -3097,6 +3286,9 @@ class ApplicationBootstrap(NSObject):
     def runConnectDialogOnMainThread(self):
         self.close_popover()
         NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+        if not adb_available():
+            self.offer_adb_download()
+            return
 
         alert = NSAlert.alloc().init()
         alert.setMessageText_("Connect or Pair ADB Wireless")
@@ -3121,6 +3313,35 @@ class ApplicationBootstrap(NSObject):
                 threading.Thread(target=run_adb_connect_safe, args=(address,), daemon=True).start()
         elif response == 1001:  # Pair Device
             self.performSelectorOnMainThread_withObject_waitUntilDone_("runPairDialogOnMainThread", None, False)
+
+    @objc.python_method
+    def offer_adb_download(self):
+        alert = NSAlert.alloc().init()
+        alert.setMessageText_("Set up ADB")
+        alert.setInformativeText_(
+            "Nothing AirShare works over Wi-Fi without it. ADB adds pairing without typing the PIN, "
+            "copying from the phone in the background, and silent file transfers.\n\n"
+            "Download Google's Android platform tools (about 15 MB)? They're kept in ~/.nothing_sync "
+            "and used only by Nothing AirShare.\n\n"
+            "Already use Homebrew? You can run \"brew install android-platform-tools\" instead."
+        )
+        alert.addButtonWithTitle_("Download ADB")
+        alert.addButtonWithTitle_("Cancel")
+        if alert.runModal() == 1000:
+            threading.Thread(target=self.download_adb_bg, daemon=True).start()
+
+    @objc.python_method
+    def download_adb_bg(self):
+        send_mac_notification("Nothing AirShare", "Downloading ADB from Google…")
+        ok, message = download_adb()
+        if ok:
+            send_mac_notification("Nothing AirShare", "ADB is ready. Turn on Wireless debugging on your phone to connect.")
+            self.performSelectorOnMainThread_withObject_waitUntilDone_("runConnectDialogOnMainThread", None, False)
+        else:
+            self.performSelectorOnMainThread_withObject_waitUntilDone_("showAdbDownloadError:", message, False)
+
+    def showAdbDownloadError_(self, message):
+        show_info_alert("ADB Not Installed", message)
 
     def runPairDialogOnMainThread(self):
         alert = NSAlert.alloc().init()
@@ -3239,7 +3460,7 @@ _instance_lock_file = None
 
 def acquire_single_instance_lock():
     """Refuse to start a second copy (e.g. the .app plus the legacy launchd agent):
-    two daemons fight over port 53317 and keep restarting each other's adb server."""
+    two daemons fight over the AirShare port and keep restarting each other's adb server."""
     global _instance_lock_file
     try:
         _instance_lock_file = open(os.path.join(CONFIG_DIR, "daemon.lock"), "w")
@@ -3260,11 +3481,11 @@ def main():
     secure_private_files()
     get_pin()  # make sure a pairing PIN exists before the server starts
 
-    # Disable ADB's built-in mDNS to prevent duplicate device connections
-    os.environ["ADB_MDNS"] = "0"
-    adb("kill-server", device=False, timeout=10)
-    if adb("start-server", device=False, timeout=20).returncode != 0:
-        print("[ADB Init Warning] Failed to restart ADB server")
+    if adb_available():
+        print(f"[ADB] Using {ADB_BIN}")
+        restart_adb_server()
+    else:
+        print("[ADB] adb isn't installed; Wi-Fi only until it is (menu → Connect ADB)")
 
     app = NSApplication.sharedApplication()
     # Menu bar only: no Dock icon, no main window

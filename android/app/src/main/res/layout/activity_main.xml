@@ -23,7 +23,8 @@
             <!-- Toolbar -->
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="@dimen/toolbar_height"
+                android:layout_height="wrap_content"
+                android:minHeight="@dimen/toolbar_height"
                 android:orientation="horizontal"
                 android:gravity="center_vertical"
                 android:paddingHorizontal="20dp"
@@ -68,6 +69,24 @@
                         android:fontFamily="@font/ndot57" />
                 </LinearLayout>
 
+                <TextView
+                    android:id="@+id/btnTextSize"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:minWidth="48dp"
+                    android:minHeight="48dp"
+                    android:layout_marginEnd="8dp"
+                    android:gravity="center"
+                    android:text="Aa"
+                    android:textColor="@color/foreground"
+                    android:textSize="18sp"
+                    android:fontFamily="sans-serif-medium"
+                    android:tag="fixed_size"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:background="?android:attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/text_size" />
+
                 <View
                     android:id="@+id/statusDot"
                     android:layout_width="8dp"
@@ -103,7 +122,7 @@
                             android:layout_height="wrap_content"
                             android:text="SYSTEM STATUS"
                             android:textColor="@color/text_secondary"
-                            android:textSize="10sp"
+                            android:textSize="11sp"
                             android:fontFamily="@font/ndot57" />
 
                         <LinearLayout
@@ -154,19 +173,25 @@
                             tools:visibility="visible" />
                     </LinearLayout>
 
-                    <!-- Card Grid Row 1 -->
-                    <LinearLayout
+                    <!-- Card grid: two columns, or one when text is large -->
+                    <GridLayout
+                        android:id="@+id/gridCards"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:orientation="horizontal"
-                        android:layout_marginTop="@dimen/card_gap">
+                        android:layout_marginTop="6dp"
+                        android:layout_marginHorizontal="-6dp"
+                        android:columnCount="2"
+                        android:orientation="horizontal">
 
                         <!-- Card 1: Send Files -->
                         <LinearLayout
                             android:id="@+id/cardSendFiles"
                             android:layout_width="0dp"
-                            android:layout_height="@dimen/card_min_height"
-                            android:layout_weight="1"
+                            android:layout_height="wrap_content"
+                            android:layout_columnWeight="1"
+                            android:layout_gravity="fill"
+                            android:layout_margin="6dp"
+                            android:minHeight="@dimen/card_min_height"
                             android:orientation="vertical"
                             android:background="@drawable/card_bg"
                             android:padding="16dp"
@@ -191,7 +216,7 @@
                                 android:layout_height="wrap_content"
                                 android:text="@string/card_send_files"
                                 android:textColor="@color/foreground"
-                                android:textSize="13sp"
+                                android:textSize="15sp"
                                 android:fontFamily="@font/ndot57" />
 
                             <TextView
@@ -200,21 +225,20 @@
                                 android:layout_height="wrap_content"
                                 android:text="@string/card_send_files_desc"
                                 android:textColor="@color/text_secondary"
-                                android:textSize="9sp"
+                                android:textSize="12sp"
                                 android:fontFamily="@font/letteramono"
                                 android:layout_marginTop="2dp" />
                         </LinearLayout>
-
-                        <Space
-                            android:layout_width="@dimen/card_gap"
-                            android:layout_height="wrap_content" />
 
                         <!-- Card 2: Clipboard Sync -->
                         <LinearLayout
                             android:id="@+id/cardClipboard"
                             android:layout_width="0dp"
-                            android:layout_height="@dimen/card_min_height"
-                            android:layout_weight="1"
+                            android:layout_height="wrap_content"
+                            android:layout_columnWeight="1"
+                            android:layout_gravity="fill"
+                            android:layout_margin="6dp"
+                            android:minHeight="@dimen/card_min_height"
                             android:orientation="vertical"
                             android:background="@drawable/card_bg"
                             android:padding="16dp"
@@ -239,7 +263,7 @@
                                 android:layout_height="wrap_content"
                                 android:text="@string/card_clipboard"
                                 android:textColor="@color/foreground"
-                                android:textSize="13sp"
+                                android:textSize="15sp"
                                 android:fontFamily="@font/ndot57" />
 
                             <TextView
@@ -248,25 +272,20 @@
                                 android:layout_height="wrap_content"
                                 android:text="@string/card_clipboard_desc"
                                 android:textColor="@color/text_secondary"
-                                android:textSize="9sp"
+                                android:textSize="12sp"
                                 android:fontFamily="@font/letteramono"
                                 android:layout_marginTop="2dp" />
                         </LinearLayout>
-                    </LinearLayout>
-
-                    <!-- Card Grid Row 2 -->
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="horizontal"
-                        android:layout_marginTop="@dimen/card_gap">
 
                         <!-- Card 3: Remote Input -->
                         <LinearLayout
                             android:id="@+id/cardRemoteInput"
                             android:layout_width="0dp"
-                            android:layout_height="@dimen/card_min_height"
-                            android:layout_weight="1"
+                            android:layout_height="wrap_content"
+                            android:layout_columnWeight="1"
+                            android:layout_gravity="fill"
+                            android:layout_margin="6dp"
+                            android:minHeight="@dimen/card_min_height"
                             android:orientation="vertical"
                             android:background="@drawable/card_bg"
                             android:padding="16dp"
@@ -291,7 +310,7 @@
                                 android:layout_height="wrap_content"
                                 android:text="@string/card_remote_input"
                                 android:textColor="@color/foreground"
-                                android:textSize="13sp"
+                                android:textSize="15sp"
                                 android:fontFamily="@font/ndot57" />
 
                             <TextView
@@ -300,21 +319,20 @@
                                 android:layout_height="wrap_content"
                                 android:text="@string/card_remote_input_desc"
                                 android:textColor="@color/text_secondary"
-                                android:textSize="9sp"
+                                android:textSize="12sp"
                                 android:fontFamily="@font/letteramono"
                                 android:layout_marginTop="2dp" />
                         </LinearLayout>
-
-                        <Space
-                            android:layout_width="@dimen/card_gap"
-                            android:layout_height="wrap_content" />
 
                         <!-- Card 4: Media Remote -->
                         <LinearLayout
                             android:id="@+id/cardMedia"
                             android:layout_width="0dp"
-                            android:layout_height="@dimen/card_min_height"
-                            android:layout_weight="1"
+                            android:layout_height="wrap_content"
+                            android:layout_columnWeight="1"
+                            android:layout_gravity="fill"
+                            android:layout_margin="6dp"
+                            android:minHeight="@dimen/card_min_height"
                             android:orientation="vertical"
                             android:background="@drawable/card_bg"
                             android:padding="16dp"
@@ -326,6 +344,7 @@
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:text="▶"
+                                android:textColor="@color/foreground"
                                 android:textSize="24sp" />
 
                             <Space
@@ -339,7 +358,7 @@
                                 android:layout_height="wrap_content"
                                 android:text="@string/card_media"
                                 android:textColor="@color/foreground"
-                                android:textSize="13sp"
+                                android:textSize="15sp"
                                 android:fontFamily="@font/ndot57" />
 
                             <TextView
@@ -348,11 +367,11 @@
                                 android:layout_height="wrap_content"
                                 android:text="@string/card_media_desc"
                                 android:textColor="@color/text_secondary"
-                                android:textSize="9sp"
+                                android:textSize="12sp"
                                 android:fontFamily="@font/letteramono"
                                 android:layout_marginTop="2dp" />
                         </LinearLayout>
-                    </LinearLayout>
+                    </GridLayout>
 
                     <!-- Expandable Clipboard Panel -->
                     <LinearLayout
@@ -360,7 +379,7 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:orientation="vertical"
-                        android:layout_marginTop="@dimen/card_gap"
+                        android:layout_marginTop="6dp"
                         android:visibility="gone"
                         tools:visibility="visible">
 
@@ -422,7 +441,7 @@
                         android:layout_height="wrap_content"
                         android:text="@string/footer_text"
                         android:textColor="@color/text_muted"
-                        android:textSize="9sp"
+                        android:textSize="11sp"
                         android:fontFamily="@font/letteramono"
                         android:layout_gravity="center_horizontal"
                         android:layout_marginTop="32dp"
@@ -448,7 +467,8 @@
                 <!-- Toolbar -->
                 <LinearLayout
                     android:layout_width="match_parent"
-                    android:layout_height="@dimen/toolbar_height"
+                    android:layout_height="wrap_content"
+                    android:minHeight="@dimen/toolbar_height"
                     android:orientation="horizontal"
                     android:gravity="center_vertical"
                     android:paddingHorizontal="20dp">
@@ -503,7 +523,7 @@
                     android:layout_height="wrap_content"
                     android:text="@string/trackpad_instructions"
                     android:textColor="@color/text_secondary"
-                    android:textSize="10sp"
+                    android:textSize="12sp"
                     android:fontFamily="@font/letteramono"
                     android:gravity="center"
                     android:paddingHorizontal="32dp"
@@ -529,7 +549,8 @@
                 <!-- Toolbar -->
                 <LinearLayout
                     android:layout_width="match_parent"
-                    android:layout_height="@dimen/toolbar_height"
+                    android:layout_height="wrap_content"
+                    android:minHeight="@dimen/toolbar_height"
                     android:orientation="horizontal"
                     android:gravity="center_vertical"
                     android:paddingHorizontal="20dp">
@@ -566,6 +587,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="♫"
+                    android:tag="fixed_size"
                     android:textSize="72sp"
                     android:textColor="@color/nothing_red_tint"
                     android:layout_gravity="center_horizontal" />
@@ -597,6 +619,7 @@
 
                     <TextView
                         android:id="@+id/btnPrev"
+                        android:tag="fixed_size"
                         android:layout_width="64dp"
                         android:layout_height="64dp"
                         android:text="⏮"
@@ -609,6 +632,7 @@
 
                     <TextView
                         android:id="@+id/btnPlayPause"
+                        android:tag="fixed_size"
                         android:layout_width="80dp"
                         android:layout_height="80dp"
                         android:text="⏯"
@@ -622,6 +646,7 @@
 
                     <TextView
                         android:id="@+id/btnNext"
+                        android:tag="fixed_size"
                         android:layout_width="64dp"
                         android:layout_height="64dp"
                         android:text="⏭"
@@ -647,6 +672,7 @@
 
                     <TextView
                         android:id="@+id/btnVolDown"
+                        android:tag="fixed_size"
                         android:layout_width="64dp"
                         android:layout_height="64dp"
                         android:text="🔉"
@@ -659,6 +685,7 @@
 
                     <TextView
                         android:id="@+id/btnMute"
+                        android:tag="fixed_size"
                         android:layout_width="80dp"
                         android:layout_height="80dp"
                         android:text="🔇"
@@ -672,6 +699,7 @@
 
                     <TextView
                         android:id="@+id/btnVolUp"
+                        android:tag="fixed_size"
                         android:layout_width="64dp"
                         android:layout_height="64dp"
                         android:text="🔊"
@@ -706,7 +734,8 @@
                 <!-- Toolbar -->
                 <LinearLayout
                     android:layout_width="match_parent"
-                    android:layout_height="@dimen/toolbar_height"
+                    android:layout_height="wrap_content"
+                    android:minHeight="@dimen/toolbar_height"
                     android:orientation="horizontal"
                     android:gravity="center_vertical"
                     android:paddingHorizontal="20dp">
@@ -734,6 +763,7 @@
                 </LinearLayout>
 
                 <ScrollView
+                    android:id="@+id/svSettings"
                     android:layout_width="match_parent"
                     android:layout_height="0dp"
                     android:layout_weight="1"
@@ -744,6 +774,104 @@
                         android:layout_height="wrap_content"
                         android:orientation="vertical"
                         android:padding="20dp">
+
+                        <!-- Section: Text size (first: the setting someone who can't read small text needs) -->
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="@string/text_size"
+                            android:textColor="@color/nothing_red"
+                            android:textSize="11sp"
+                            android:textStyle="bold"
+                            android:fontFamily="@font/ndot57" />
+
+                        <TextView
+                            android:id="@+id/tvTextSizeValue"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="Default · 100%"
+                            android:textColor="@color/foreground"
+                            android:textSize="16sp"
+                            android:fontFamily="@font/letteramono"
+                            android:layout_marginTop="12dp" />
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="horizontal"
+                            android:gravity="center_vertical"
+                            android:layout_marginTop="8dp">
+
+                            <Button
+                                android:id="@+id/btnTextSmaller"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:minWidth="56dp"
+                                android:minHeight="48dp"
+                                android:background="@drawable/btn_dark"
+                                app:backgroundTint="@color/btn_dark_bg"
+                                android:text="A−"
+                                android:textColor="@color/foreground"
+                                android:textSize="14sp"
+                                android:fontFamily="sans-serif-medium"
+                                android:tag="fixed_size"
+                                android:contentDescription="@string/text_smaller" />
+
+                            <SeekBar
+                                android:id="@+id/seekTextSize"
+                                style="@style/Widget.AppCompat.SeekBar.Discrete"
+                                android:layout_width="0dp"
+                                android:layout_height="48dp"
+                                android:layout_weight="1"
+                                android:max="5"
+                                android:progress="1"
+                                android:progressTint="@color/nothing_red"
+                                android:thumbTint="@color/nothing_red"
+                                android:tickMarkTint="@color/text_tertiary"
+                                android:contentDescription="@string/text_size" />
+
+                            <Button
+                                android:id="@+id/btnTextLarger"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:minWidth="56dp"
+                                android:minHeight="48dp"
+                                android:background="@drawable/btn_dark"
+                                app:backgroundTint="@color/btn_dark_bg"
+                                android:text="A+"
+                                android:textColor="@color/foreground"
+                                android:textSize="20sp"
+                                android:fontFamily="sans-serif-medium"
+                                android:tag="fixed_size"
+                                android:contentDescription="@string/text_larger" />
+                        </LinearLayout>
+
+                        <androidx.appcompat.widget.SwitchCompat
+                            android:id="@+id/switchEasyFont"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:minHeight="48dp"
+                            android:layout_marginTop="8dp"
+                            android:text="@string/easy_font"
+                            android:textColor="@color/foreground"
+                            android:fontFamily="@font/letteramono"
+                            android:thumbTint="@color/foreground"
+                            android:trackTint="@color/nothing_red_tint" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="@string/text_size_hint"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="12sp"
+                            android:fontFamily="@font/letteramono"
+                            android:lineSpacingMultiplier="1.2" />
+
+                        <View
+                            android:layout_width="match_parent"
+                            android:layout_height="1dp"
+                            android:background="@color/divider"
+                            android:layout_marginVertical="24dp" />
 
                         <!-- Section: Connection -->
                         <TextView
@@ -767,7 +895,9 @@
                         <EditText
                             android:id="@+id/etMacIp"
                             android:layout_width="match_parent"
-                            android:layout_height="48dp"
+                            android:layout_height="wrap_content"
+                            android:minHeight="48dp"
+                            android:paddingVertical="10dp"
                             android:background="@drawable/input_bg"
                             android:textColor="@color/foreground"
                             android:textSize="14sp"
@@ -790,13 +920,15 @@
                         <EditText
                             android:id="@+id/etMacPort"
                             android:layout_width="match_parent"
-                            android:layout_height="48dp"
+                            android:layout_height="wrap_content"
+                            android:minHeight="48dp"
+                            android:paddingVertical="10dp"
                             android:background="@drawable/input_bg"
                             android:textColor="@color/foreground"
                             android:textSize="14sp"
                             android:fontFamily="@font/letteramono"
                             android:paddingHorizontal="16dp"
-                            android:text="53317"
+                            android:text="53340"
                             android:textColorHint="@color/text_tertiary"
                             android:layout_marginTop="6dp"
                             android:inputType="number" />
@@ -813,7 +945,9 @@
                         <EditText
                             android:id="@+id/etSecurityPin"
                             android:layout_width="match_parent"
-                            android:layout_height="48dp"
+                            android:layout_height="wrap_content"
+                            android:minHeight="48dp"
+                            android:paddingVertical="10dp"
                             android:background="@drawable/input_bg"
                             android:textColor="@color/foreground"
                             android:textSize="14sp"
@@ -852,13 +986,15 @@
                         <EditText
                             android:id="@+id/etLocalPort"
                             android:layout_width="match_parent"
-                            android:layout_height="48dp"
+                            android:layout_height="wrap_content"
+                            android:minHeight="48dp"
+                            android:paddingVertical="10dp"
                             android:background="@drawable/input_bg"
                             android:textColor="@color/foreground"
                             android:textSize="14sp"
                             android:fontFamily="@font/letteramono"
                             android:paddingHorizontal="16dp"
-                            android:text="53317"
+                            android:text="53340"
                             android:textColorHint="@color/text_tertiary"
                             android:layout_marginTop="6dp"
                             android:inputType="number" />
@@ -926,64 +1062,6 @@
                             android:background="@color/divider"
                             android:layout_marginVertical="24dp" />
 
-                        <!-- Section: Font Size -->
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="FONT SIZE"
-                            android:textColor="@color/nothing_red"
-                            android:textSize="11sp"
-                            android:textStyle="bold"
-                            android:fontFamily="@font/ndot57" />
-
-                        <RadioGroup
-                            android:id="@+id/rgFontSize"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:orientation="horizontal"
-                            android:layout_marginTop="12dp">
-
-                            <RadioButton
-                                android:id="@+id/rbFontSmall"
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:text="SMALL"
-                                android:textColor="@color/foreground"
-                                android:buttonTint="@color/foreground"
-                                android:fontFamily="@font/letteramono"
-                                android:textSize="12sp" />
-
-                            <RadioButton
-                                android:id="@+id/rbFontMedium"
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:text="MEDIUM"
-                                android:textColor="@color/foreground"
-                                android:buttonTint="@color/foreground"
-                                android:fontFamily="@font/letteramono"
-                                android:textSize="12sp"
-                                android:checked="true" />
-
-                            <RadioButton
-                                android:id="@+id/rbFontLarge"
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:text="LARGE"
-                                android:textColor="@color/foreground"
-                                android:buttonTint="@color/foreground"
-                                android:fontFamily="@font/letteramono"
-                                android:textSize="12sp" />
-                        </RadioGroup>
-
-                        <View
-                            android:layout_width="match_parent"
-                            android:layout_height="1dp"
-                            android:background="@color/divider"
-                            android:layout_marginVertical="24dp" />
-
                         <!-- Section: Active Plugins -->
                         <TextView
                             android:layout_width="wrap_content"
@@ -997,7 +1075,8 @@
                         <androidx.appcompat.widget.SwitchCompat
                             android:id="@+id/switchClipboardSync"
                             android:layout_width="match_parent"
-                            android:layout_height="48dp"
+                            android:layout_height="wrap_content"
+                            android:minHeight="48dp"
                             android:text="Clipboard Sync"
                             android:textColor="@color/foreground"
                             android:fontFamily="@font/letteramono"
@@ -1008,7 +1087,8 @@
                         <androidx.appcompat.widget.SwitchCompat
                             android:id="@+id/switchFindPhone"
                             android:layout_width="match_parent"
-                            android:layout_height="48dp"
+                            android:layout_height="wrap_content"
+                            android:minHeight="48dp"
                             android:text="Find My Phone (Ring)"
                             android:textColor="@color/foreground"
                             android:fontFamily="@font/letteramono"
@@ -1019,7 +1099,8 @@
                         <androidx.appcompat.widget.SwitchCompat
                             android:id="@+id/switchDndSync"
                             android:layout_width="match_parent"
-                            android:layout_height="48dp"
+                            android:layout_height="wrap_content"
+                            android:minHeight="48dp"
                             android:text="Focus / Do Not Disturb Sync"
                             android:textColor="@color/foreground"
                             android:fontFamily="@font/letteramono"
@@ -1030,7 +1111,8 @@
                         <androidx.appcompat.widget.SwitchCompat
                             android:id="@+id/switchRemoteInput"
                             android:layout_width="match_parent"
-                            android:layout_height="48dp"
+                            android:layout_height="wrap_content"
+                            android:minHeight="48dp"
                             android:text="Remote Trackpad Input"
                             android:textColor="@color/foreground"
                             android:fontFamily="@font/letteramono"
@@ -1057,7 +1139,8 @@
                         <Button
                             android:id="@+id/btnWirelessDebugging"
                             android:layout_width="match_parent"
-                            android:layout_height="48dp"
+                            android:layout_height="wrap_content"
+                            android:minHeight="48dp"
                             android:background="@drawable/btn_dark"
                             app:backgroundTint="@color/btn_dark_bg"
                             android:text="⚙ WIRELESS DEBUGGING"
@@ -1075,7 +1158,8 @@
                         <Button
                             android:id="@+id/btnSaveSettings"
                             android:layout_width="match_parent"
-                            android:layout_height="48dp"
+                            android:layout_height="wrap_content"
+                            android:minHeight="48dp"
                             android:background="@drawable/btn_white"
                             android:text="SAVE SETTINGS"
                             android:textColor="@color/background"
@@ -1104,7 +1188,8 @@
                 <!-- Toolbar -->
                 <LinearLayout
                     android:layout_width="match_parent"
-                    android:layout_height="@dimen/toolbar_height"
+                    android:layout_height="wrap_content"
+                    android:minHeight="@dimen/toolbar_height"
                     android:orientation="horizontal"
                     android:gravity="center_vertical"
                     android:paddingHorizontal="20dp">
@@ -1148,6 +1233,7 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:text="● NOTHING"
+                            android:tag="fixed_size"
                             android:textColor="@color/foreground"
                             android:textSize="36sp"
                             android:fontFamily="@font/ndot55"
@@ -1164,7 +1250,8 @@
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="v2.7.0"
+                            android:id="@+id/tvAboutVersion"
+                            android:text="v—"
                             android:textColor="@color/text_secondary"
                             android:textSize="14sp"
                             android:fontFamily="@font/letteramono"
@@ -1204,7 +1291,7 @@
                             android:layout_height="wrap_content"
                             android:text="An unofficial tribute to the design language of Nothing."
                             android:textColor="@color/text_tertiary"
-                            android:textSize="10sp"
+                            android:textSize="11sp"
                             android:fontFamily="@font/letteramono"
                             android:gravity="center" />
                     </LinearLayout>
@@ -1349,9 +1436,10 @@
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="v2.7.0"
+            android:id="@+id/tvDrawerVersion"
+            android:text="v—"
             android:textColor="@color/text_muted"
-            android:textSize="10sp"
+            android:textSize="11sp"
             android:fontFamily="@font/letteramono"
             android:padding="20dp"
             android:layout_gravity="bottom" />

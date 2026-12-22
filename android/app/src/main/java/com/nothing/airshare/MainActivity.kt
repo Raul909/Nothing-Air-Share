@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -23,7 +24,9 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.widget.Button
+import android.widget.GridLayout
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -103,6 +106,7 @@ class MainActivity : AppCompatActivity() {
                     .setNegativeButton("Decline") { _, _ -> approvalDialogs.remove(id); FileTransferService.resolveApproval(id, false) }
                     .setCancelable(false)
                     .show()
+                dialog.window?.decorView?.let { TextScale.apply(it) }
                 approvalDialogs[id] = dialog
                 handler.postDelayed({ if (approvalDialogs.remove(id) != null && dialog.isShowing) dialog.dismiss() }, 120_000)
             }
@@ -112,7 +116,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Apply theme before inflating views to avoid recreation flicker
-        AppCompatDelegate.setDefaultNightMode(nightMode(Prefs.of(this).getString("pref_theme", "system")))
+        AppCompatDelegate.setDefaultNightMode(nightMode(Prefs.of(this).getString(Prefs.KEY_THEME, "system")))
 
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
@@ -157,15 +161,19 @@ class MainActivity : AppCompatActivity() {
         val drawerLayout = binding.root
         binding.btnMenu.setOnClickListener { drawerLayout.openDrawer(GravityCompat.START) }
         binding.tvDeviceName.text = Build.MODEL
+        val version = "v${appVersion()}"
+        binding.tvAboutVersion.text = version
+        binding.tvDrawerVersion.text = version
 
         loadSettingsIntoForm()
-        applyFontSettings()
+        applyTextSettings()
 
         binding.drawerSettings.setOnClickListener {
             drawerLayout.closeDrawer(GravityCompat.START)
-            loadSettingsIntoForm()
-            binding.overlaySettings.visibility = View.VISIBLE
+            openSettings()
         }
+        // "Aa" in the toolbar: straight to Text size, at the top of Settings.
+        binding.btnTextSize.setOnClickListener { openSettings() }
         binding.drawerAbout.setOnClickListener {
             drawerLayout.closeDrawer(GravityCompat.START)
             binding.overlayAbout.visibility = View.VISIBLE
@@ -184,6 +192,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         binding.btnSaveSettings.setOnClickListener { saveSettings() }
+        setupTextSizeControls()
         binding.btnBackAbout.setOnClickListener { binding.overlayAbout.visibility = View.GONE }
 
         // --- Cards ---
@@ -310,12 +319,11 @@ class MainActivity : AppCompatActivity() {
         binding.switchFindPhone.isChecked = Prefs.findPhone(this)
         binding.switchDndSync.isChecked = Prefs.dndSync(this)
         binding.switchRemoteInput.isChecked = prefs.getBoolean(Prefs.KEY_REMOTE_INPUT, true)
-        when (prefs.getString("pref_font_size", "medium")) {
-            "small" -> binding.rbFontSmall.isChecked = true
-            "large" -> binding.rbFontLarge.isChecked = true
-            else -> binding.rbFontMedium.isChecked = true
-        }
-        when (prefs.getString("pref_theme", "system")) {
+        val step = Prefs.textSizeStep(this)
+        binding.seekTextSize.progress = step
+        showTextSizeLabel(step)
+        binding.switchEasyFont.isChecked = Prefs.easyFont(this)
+        when (prefs.getString(Prefs.KEY_THEME, "system")) {
             "light" -> binding.rbThemeLight.isChecked = true
             "dark" -> binding.rbThemeDark.isChecked = true
             else -> binding.rbThemeSystem.isChecked = true
@@ -331,11 +339,6 @@ class MainActivity : AppCompatActivity() {
         if (pin.length > Prefs.MAX_PIN_LENGTH) {
             Toast.makeText(this, "PIN is too long", Toast.LENGTH_SHORT).show()
             return
-        }
-        val fontSize = when (binding.rgFontSize.checkedRadioButtonId) {
-            R.id.rbFontSmall -> "small"
-            R.id.rbFontLarge -> "large"
-            else -> "medium"
         }
         val theme = when (binding.rgTheme.checkedRadioButtonId) {
             R.id.rbThemeLight -> "light"
@@ -357,14 +360,12 @@ class MainActivity : AppCompatActivity() {
             .putBoolean(Prefs.KEY_FIND_PHONE, binding.switchFindPhone.isChecked)
             .putBoolean(Prefs.KEY_DND_SYNC, binding.switchDndSync.isChecked)
             .putBoolean(Prefs.KEY_REMOTE_INPUT, binding.switchRemoteInput.isChecked)
-            .putString("pref_font_size", fontSize)
-            .putString("pref_theme", theme)
+            .putString(Prefs.KEY_THEME, theme)
             .commit()  // read back right away by the service threads below
 
         Prefs.writeClipSyncMarker(this)
         if (pin != oldPin || Prefs.manualMac(this) != oldManual) MacSession.restart()
         if (Prefs.clipSync(this) != oldClipSync) MacSession.sendPrefs(this)
-        applyFontSettings()
         AppCompatDelegate.setDefaultNightMode(nightMode(theme))
 
         // The file server and NSD advertisement use the local port: restart the
@@ -391,10 +392,10 @@ class MainActivity : AppCompatActivity() {
                 val via = if (MacSession.currentTarget?.tunnel == true) "ADB" else "Wi-Fi"
                 "CONNECTED" to "Connected to ${MacSession.macName ?: "your Mac"} via $via"
             }
-            MacSession.Status.NOT_PAIRED -> "NOT PAIRED" to "Enter the PIN shown in your Mac's menu bar (☰ → Settings), or connect over ADB"
-            MacSession.Status.WRONG_PIN -> "WRONG PIN" to "Your Mac uses a different PIN — check ☰ → Settings → Security PIN"
+            MacSession.Status.NOT_PAIRED -> "NOT PAIRED" to "Type the PIN from your Mac (menu bar dot → PIN) under ☰ → Settings, or connect over ADB"
+            MacSession.Status.WRONG_PIN -> "WRONG PIN" to "Your Mac uses a different PIN — check ☰ → Settings → Pairing PIN"
             MacSession.Status.LOCKED_OUT -> "PLEASE WAIT" to "Too many wrong PINs; the Mac is pausing new attempts"
-            MacSession.Status.MAC_OUTDATED -> "UPDATE MAC APP" to "Your Mac runs an older AirShare — update it to v2.11"
+            MacSession.Status.MAC_OUTDATED -> "UPDATE MAC APP" to "Your Mac runs an older AirShare — install the latest Mac app"
             MacSession.Status.SEARCHING -> "SEARCHING" to "Looking for your Mac…"
         }
         binding.tvStatusLabel.text = label
@@ -430,7 +431,7 @@ class MainActivity : AppCompatActivity() {
             }
             val label = TextView(this).apply {
                 text = "${if (device.isMac) "💻" else "📱"} $name"
-                setTextColor(0xFFFFFFFF.toInt())
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.foreground))
                 textSize = 14f
                 typeface = ResourcesCompat.getFont(this@MainActivity, R.font.letteramono)
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -449,17 +450,19 @@ class MainActivity : AppCompatActivity() {
             }
             row.addView(label)
             row.addView(send)
+            TextScale.apply(row)
             binding.llDevicesContainer.addView(row)
         }
 
         for (file in pendingFiles) {
             val label = TextView(this).apply {
                 text = "📤 ${file.name} (${formatFileSize(file.length())}) [waiting for Mac]"
-                setTextColor(0xFF888888.toInt())
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
                 textSize = 13f
                 typeface = ResourcesCompat.getFont(this@MainActivity, R.font.letteramono)
                 setPadding(8)
             }
+            TextScale.apply(label)
             binding.llDevicesContainer.addView(label)
         }
     }
@@ -480,31 +483,89 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun applyFontSettings() {
-        val scale = when (Prefs.of(this).getString("pref_font_size", "medium")) {
-            "small" -> 0.90f
-            "large" -> 1.20f
-            else -> 1.00f
-        }
-        val sp = android.util.TypedValue.COMPLEX_UNIT_SP
-        binding.tvTitle.setTextSize(sp, 24f * scale)
-        binding.tvSubtitle.setTextSize(sp, 14f * scale)
-        binding.tvStatusLabel.setTextSize(sp, 18f * scale)
-        binding.tvStatus.setTextSize(sp, 14f * scale)
-        for (v in listOf(binding.tvSendFilesTitle, binding.tvClipboardTitle, binding.tvRemoteInputTitle, binding.tvCardMediaTitle)) {
-            v.setTextSize(sp, 15f * scale)
-        }
-        for (v in listOf(binding.tvSendFilesDesc, binding.tvClipboardDesc, binding.tvRemoteInputDesc, binding.tvCardMediaDesc)) {
-            v.setTextSize(sp, 12f * scale)
-        }
-        binding.tvDrawerTitle.setTextSize(sp, 28f * scale)
-        binding.tvDrawerSubtitle.setTextSize(sp, 14f * scale)
-        binding.tvDeviceName.setTextSize(sp, 12f * scale)
-        binding.tvDevicesHeader.setTextSize(sp, 12f * scale)
-        binding.tvNoDevices.setTextSize(sp, 13f * scale)
-        binding.drawerSettings.setTextSize(sp, 14f * scale)
-        binding.drawerAbout.setTextSize(sp, 14f * scale)
+    // ── Text size & Easy-to-read font ────────────────────────────────────────
+
+    private fun openSettings() {
+        loadSettingsIntoForm()
+        binding.svSettings.scrollTo(0, 0)
+        binding.overlaySettings.visibility = View.VISIBLE
     }
+
+    /** Text size and font change live (no Save needed) so their effect is visible at once. */
+    private fun setupTextSizeControls() {
+        // Plain letters for the text-size controls, whatever the theme's font
+        // (the theme's dot-matrix default would win over the layout's fontFamily).
+        val plain = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        for (v in listOf(binding.btnTextSize, binding.btnTextSmaller, binding.btnTextLarger)) v.typeface = plain
+        binding.seekTextSize.max = TextScale.STEPS.lastIndex
+        binding.seekTextSize.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            private var dragging = false
+            override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                showTextSizeLabel(progress)
+                // While dragging only the label changes, so the slider doesn't
+                // move under the finger; taps and accessibility actions apply at once.
+                if (!dragging) setTextSizeStep(progress)
+            }
+            override fun onStartTrackingTouch(bar: SeekBar) { dragging = true }
+            override fun onStopTrackingTouch(bar: SeekBar) {
+                dragging = false
+                setTextSizeStep(bar.progress)
+            }
+        })
+        binding.btnTextSmaller.setOnClickListener { setTextSizeStep(Prefs.textSizeStep(this) - 1) }
+        binding.btnTextLarger.setOnClickListener { setTextSizeStep(Prefs.textSizeStep(this) + 1) }
+        binding.switchEasyFont.setOnCheckedChangeListener { _, checked ->
+            if (checked == Prefs.easyFont(this)) return@setOnCheckedChangeListener
+            Prefs.of(this).edit().putBoolean(Prefs.KEY_EASY_FONT, checked).apply()
+            applyTextSettings()
+        }
+    }
+
+    private fun setTextSizeStep(requested: Int) {
+        val step = requested.coerceIn(0, TextScale.STEPS.lastIndex)
+        binding.seekTextSize.progress = step
+        showTextSizeLabel(step)
+        if (step == Prefs.textSizeStep(this) && Prefs.of(this).contains(Prefs.KEY_TEXT_SIZE)) return
+        Prefs.of(this).edit().putInt(Prefs.KEY_TEXT_SIZE, step).apply()
+        applyTextSettings()
+    }
+
+    private fun showTextSizeLabel(step: Int) {
+        val label = TextScale.label(step)
+        binding.tvTextSizeValue.text = label
+        binding.btnTextSmaller.isEnabled = step > 0
+        binding.btnTextLarger.isEnabled = step < TextScale.STEPS.lastIndex
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) binding.seekTextSize.stateDescription = label
+    }
+
+    private fun applyTextSettings() {
+        TextScale.apply(binding.root)
+        applyCardColumns(TextScale.combined(this) >= TextScale.SINGLE_COLUMN_FROM)
+    }
+
+    /** One card per row once the text is large, so titles aren't squeezed into half the width. */
+    private fun applyCardColumns(single: Boolean) {
+        val grid = binding.gridCards
+        val columns = if (single) 1 else 2
+        if (grid.columnCount == columns) return
+        val minHeight = resources.getDimensionPixelSize(if (single) R.dimen.card_min_height_single else R.dimen.card_min_height)
+        for (i in 0 until grid.childCount) {
+            val card = grid.getChildAt(i)
+            // GridLayout writes the cells it picked back into the params; reset them
+            // so it can place the cards again for the new column count.
+            val lp = card.layoutParams as GridLayout.LayoutParams
+            lp.rowSpec = GridLayout.spec(GridLayout.UNDEFINED)
+            lp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
+            card.layoutParams = lp
+            card.minimumHeight = minHeight
+        }
+        grid.columnCount = columns
+    }
+
+    private fun appVersion(): String = try {
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+    } catch (e: Exception) { "?" }
 
     // ---------------------------------------------------------------------------------
     // Trackpad — MacBook-style multi-touch. Tap = left click, two-finger tap = right

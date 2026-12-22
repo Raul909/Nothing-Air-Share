@@ -3,6 +3,7 @@
     <dimen name="card_corner_radius">16dp</dimen>
     <dimen name="card_padding">20dp</dimen>
     <dimen name="card_min_height">130dp</dimen>
+    <dimen name="card_min_height_single">96dp</dimen>
     <dimen name="card_gap">12dp</dimen>
     <dimen name="btn_corner_radius">20dp</dimen>
     <dimen name="screen_padding">20dp</dimen>

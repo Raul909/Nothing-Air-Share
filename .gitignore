@@ -1,24 +1,22 @@
-# Added by code-review-graph
-.code-review-graph/
-
-# Python Virtual Environment & cache
+# Python
 .venv/
 __pycache__/
 *.pyc
 
-# macOS metadata
+# macOS
 .DS_Store
 
-# Runtime logs
+# Logs
 *.log
 app_log.txt
 app_run.log
 
-
-# Android build outputs and caches
+# Build output (Android, and the Mac app + DMG from mac/build.sh)
 .gradle/
 build/
 **/build/
+dist/
+*.dmg
 local.properties
 .navigation/
 captures/
@@ -33,8 +31,7 @@ captures/
 secrets.properties
 signing.properties
 
-
-# Agent & IDE configs (never commit — may leak local paths / tooling context)
+# Local editor and tool settings: never committed (they can hold local paths)
 AGENTS.md
 CLAUDE.md
 GEMINI.md

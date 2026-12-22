@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- TextScale keeps each text's original size, font and colour here. -->
+    <item name="text_scale_original" type="id" />
+</resources>

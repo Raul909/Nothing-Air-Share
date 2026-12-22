@@ -11,12 +11,14 @@ import base64
 import io
 import os
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import zipfile
 
 _HOME = tempfile.mkdtemp(prefix="airshare-test-home-")
 os.environ["HOME"] = _HOME
@@ -74,6 +76,9 @@ class DaemonTestCase(unittest.TestCase):
         threading.Thread(target=self._accept_loop, daemon=True).start()
 
     def tearDown(self):
+        # A retry timer this test left behind (e.g. the bridge watchdog) must not
+        # deliver its clip into the next test's session.
+        u.clipsync.pending = None
         for s in u.live_sessions():
             s.close()
         self.server.close()
@@ -531,6 +536,78 @@ class ConfigTests(DaemonTestCase):
         self.assertEqual(u.safe_filename("../../.zshrc"), "zshrc")
         self.assertEqual(u.safe_filename("a\x00b\nc.txt"), "abc.txt")
         self.assertEqual(u.safe_filename(""), "file.bin")
+
+
+class MacSetupTests(DaemonTestCase):
+    def test_never_listens_on_the_localsend_port(self):
+        ours = {u.LAN_PORT, u.ADB_REVERSE_PORT, *u.LAN_PORT_FALLBACKS}
+        self.assertNotIn(u.LOCALSEND_PORT, ours)
+        self.assertEqual(u.LOCALSEND_PORT, 53317)
+
+    def test_port_taken_by_another_app_uses_a_fallback(self):
+        blocker = socket.socket()
+        blocker.bind(("0.0.0.0", 0))
+        blocker.listen(1)
+        spare = socket.socket()
+        spare.bind(("0.0.0.0", 0))
+        free_port = spare.getsockname()[1]
+        spare.close()
+        saved = (u.LAN_PORT, u.LAN_PORT_FALLBACKS, u.lan_port)
+        u.LAN_PORT, u.LAN_PORT_FALLBACKS = blocker.getsockname()[1], [blocker.getsockname()[1], free_port]
+        try:
+            server = u.bind_lan_server(sleep=lambda s: None)
+            self.assertEqual((server.getsockname()[1], u.lan_port), (free_port, free_port))
+            server.close()
+            self.assertIn(str(free_port), self.notifications[-1][1])
+        finally:
+            u.LAN_PORT, u.LAN_PORT_FALLBACKS, u.lan_port = saved
+            blocker.close()
+
+    def test_free_default_port_is_used(self):
+        spare = socket.socket()
+        spare.bind(("0.0.0.0", 0))
+        port = spare.getsockname()[1]
+        spare.close()
+        saved = (u.LAN_PORT, u.lan_port)
+        u.LAN_PORT = port
+        try:
+            server = u.bind_lan_server(sleep=lambda s: None)
+            self.assertEqual(u.lan_port, port)
+            server.close()
+            self.assertEqual(self.notifications, [])
+        finally:
+            u.LAN_PORT, u.lan_port = saved
+
+    def test_platform_tools_zip_is_unpacked_safely(self):
+        work = tempfile.mkdtemp()
+        zip_path = os.path.join(work, "tools.zip")
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            def add(name, data, mode):
+                info = zipfile.ZipInfo(name)
+                info.external_attr = mode << 16
+                zf.writestr(info, data)
+            add("platform-tools/adb", b"#!/bin/sh\n", stat.S_IFREG | 0o755)
+            add("platform-tools/NOTICE.txt", b"notice", stat.S_IFREG | 0o644)
+            add("platform-tools/../../escape.txt", b"no", stat.S_IFREG | 0o644)
+            add("other/thing", b"no", stat.S_IFREG | 0o644)
+            add("platform-tools/link", b"/etc/passwd", stat.S_IFLNK | 0o777)
+        dest = os.path.join(work, "out")
+        u._extract_platform_tools(zip_path, dest)
+        self.assertEqual(sorted(os.listdir(os.path.join(dest, "platform-tools"))), ["NOTICE.txt", "adb"])
+        self.assertTrue(os.access(os.path.join(dest, "platform-tools", "adb"), os.X_OK))
+        self.assertFalse(os.access(os.path.join(dest, "platform-tools", "NOTICE.txt"), os.X_OK))
+        self.assertFalse(os.path.exists(os.path.join(work, "escape.txt")))
+        self.assertFalse(os.path.exists(os.path.join(dest, "other")))
+
+    def test_missing_adb_is_reported_not_raised(self):
+        real_adb, real_find, saved_bin = self._saved["adb"], u.find_adb, u.ADB_BIN
+        u.find_adb, u.ADB_BIN = (lambda: None), None
+        try:
+            res = real_adb("devices", device=False)
+            self.assertEqual(res.returncode, 127)
+            self.assertFalse(u.adb_available())
+        finally:
+            u.find_adb, u.ADB_BIN = real_find, saved_bin
 
 
 if __name__ == "__main__":
