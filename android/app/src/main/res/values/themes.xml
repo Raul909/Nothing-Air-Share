@@ -1,5 +1,5 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
-    <style name="Theme.NothingAirShare" parent="Theme.MaterialComponents.NoActionBar">
+    <style name="Theme.NothingAirShare" parent="Theme.MaterialComponents.DayNight.NoActionBar">
         <item name="colorPrimary">@color/nothing_red</item>
         <item name="colorPrimaryVariant">@color/nothing_red_dark</item>
         <item name="colorOnPrimary">@color/foreground</item>

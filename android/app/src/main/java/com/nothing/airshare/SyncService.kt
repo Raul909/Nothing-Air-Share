@@ -305,7 +305,7 @@ class SyncService : Service(), NsdHelper.NsdListener {
             "Connected to ${MacSession.macName ?: "your Mac"} via $via"
         }
         MacSession.Status.NOT_PAIRED -> "Not paired — enter your Mac's PIN in Settings"
-        MacSession.Status.WRONG_PIN -> "Wrong PIN — check Settings → Security PIN"
+        MacSession.Status.WRONG_PIN -> "Wrong PIN — check Settings → Pairing PIN"
         MacSession.Status.LOCKED_OUT -> "Too many wrong PINs — retrying shortly"
         MacSession.Status.MAC_OUTDATED -> "Update Nothing AirShare on your Mac (v2.11+)"
         MacSession.Status.SEARCHING -> "Looking for your Mac…"
