@@ -3,6 +3,54 @@
 All notable changes to **Nothing AirShare**. The newest build is always on the
 [Releases page](https://github.com/Raul909/Nothing-Air-Share/releases/latest).
 
+## v2.12.0 — Mac App Download & Easy-to-Read Text
+
+**Mac app**
+- Ships as **NothingAirShare.dmg**: drag it to Applications and open it. Homebrew,
+  Python and Terminal are no longer needed (`setup_mac.command` still builds it
+  from source, e.g. for Intel Macs)
+- ADB is optional and isn't bundled. **Connect ADB** offers **Download ADB**,
+  which fetches Google's platform tools from `dl.google.com`, refuses them unless
+  they're signed by Google, and keeps them in `~/.nothing_sync/platform-tools`.
+  An existing Homebrew or Android Studio `adb` is used first
+- If another app holds AirShare's port, the Mac app no longer retries forever:
+  it moves to a free port (53341–53350), advertises that one over Bonjour and the
+  ADB tunnel, and says which app is in the way
+- The app asks for local-network access with a clear reason, and its Bonjour
+  services are declared so macOS lets discovery through
+
+**Works alongside LocalSend**
+- AirShare's port moved from 53317, which LocalSend also uses, to **53340**, on the
+  Mac and for the phone's own file server, so the two apps no longer fight over
+  it on either device. Phones find the new port by themselves (Bonjour and the
+  ADB tunnel); a port saved in the phone's Settings under the old default is
+  updated automatically. With a Manual Mac IP on an older phone app, set *Mac
+  Command Port* to 53340
+
+**Phone app: text size**
+- New **Text size** setting with six steps from 85% to 175% (**A−**/**A+** or a
+  slider) that scales every piece of text in the app, including dialogs and the
+  device list, on top of the phone's own font size. It applies right away; big
+  headings grow a little less so they don't crowd the screen
+- **Easy-to-read font** swaps the dot-matrix lettering for a plain typeface and
+  darkens grey text
+- An **Aa** button on the home screen opens it directly
+- Layouts grow with the text instead of cutting it off: toolbars, buttons and
+  fields have a minimum height and stretch, cards in a row stay the same height,
+  and from 130% the home screen switches to one card per row
+- Replaces the old Small/Default/Large font option (your choice carries over)
+
+**Phone app: fixes**
+- The light theme showed dark cards with dark text, and the menu and back
+  icons were invisible; cards, icons and dialogs now follow the theme
+- The status card and notification pointed to a "Security PIN" setting that
+  doesn't exist; they now name **Pairing PIN**
+- The version shown in the menu and About comes from the app itself
+
+**Repository**
+- Removed the pre-v2.11 scripts (`clipboard_sync.py`, `setup_app.py`, the old
+  LaunchAgent and `build_apk.sh`) and unused images
+
 ## v2.11.0 — Paired & Encrypted, Reliable Sync Everywhere
 
 > **Update both sides:** v2.11 speaks a new encrypted protocol (see
