@@ -38,6 +38,7 @@ import androidx.core.content.IntentCompat
 import androidx.core.content.res.ResourcesCompat
 import androidx.core.view.GravityCompat
 import androidx.core.view.setPadding
+import androidx.drawerlayout.widget.DrawerLayout
 import com.nothing.airshare.databinding.ActivityMainBinding
 
 class MainActivity : AppCompatActivity() {
@@ -52,7 +53,8 @@ class MainActivity : AppCompatActivity() {
     private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener { updateClipboardUI() }
 
     private val handler = Handler(Looper.getMainLooper())
-    private val checkFolderRunnable = object : Runnable {
+    /** Keeps the drawer's list (nearby devices, queued files) fresh while it's open. */
+    private val refreshDrawerRunnable = object : Runnable {
         override fun run() {
             updateDeviceListUI()
             handler.postDelayed(this, 1000)
@@ -119,6 +121,7 @@ class MainActivity : AppCompatActivity() {
         AppCompatDelegate.setDefaultNightMode(nightMode(Prefs.of(this).getString(Prefs.KEY_THEME, "system")))
 
         super.onCreate(savedInstanceState)
+        Power.init(this)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
         supportActionBar?.hide()
@@ -160,6 +163,12 @@ class MainActivity : AppCompatActivity() {
         // --- Drawer ---
         val drawerLayout = binding.root
         binding.btnMenu.setOnClickListener { drawerLayout.openDrawer(GravityCompat.START) }
+        drawerLayout.addDrawerListener(object : DrawerLayout.SimpleDrawerListener() {
+            override fun onDrawerStateChanged(newState: Int) {
+                if (newState != DrawerLayout.STATE_IDLE) updateDeviceListUI()  // current before it slides in
+                refreshDrawerWhileOpen()
+            }
+        })
         binding.tvDeviceName.text = Build.MODEL
         val version = "v${appVersion()}"
         binding.tvAboutVersion.text = version
@@ -213,13 +222,13 @@ class MainActivity : AppCompatActivity() {
         }
         binding.cardRemoteInput.setOnClickListener {
             if (Prefs.of(this).getBoolean(Prefs.KEY_REMOTE_INPUT, true)) {
-                binding.overlayTrackpad.visibility = View.VISIBLE
+                showTrackpad(true)
             } else {
                 Toast.makeText(this, "Remote Trackpad plugin is disabled in Settings", Toast.LENGTH_SHORT).show()
             }
         }
         binding.cardMedia.setOnClickListener { binding.overlayMedia.visibility = View.VISIBLE }
-        binding.btnBackTrackpad.setOnClickListener { binding.overlayTrackpad.visibility = View.GONE }
+        binding.btnBackTrackpad.setOnClickListener { showTrackpad(false) }
         binding.btnBackMedia.setOnClickListener { binding.overlayMedia.visibility = View.GONE }
 
         setupTrackpadGestures()
@@ -255,7 +264,7 @@ class MainActivity : AppCompatActivity() {
     override fun onBackPressed() {
         val drawerLayout = binding.root
         when {
-            binding.overlayTrackpad.visibility == View.VISIBLE -> binding.overlayTrackpad.visibility = View.GONE
+            binding.overlayTrackpad.visibility == View.VISIBLE -> showTrackpad(false)
             binding.overlayMedia.visibility == View.VISIBLE -> binding.overlayMedia.visibility = View.GONE
             binding.overlaySettings.visibility == View.VISIBLE -> binding.overlaySettings.visibility = View.GONE
             binding.overlayAbout.visibility == View.VISIBLE -> binding.overlayAbout.visibility = View.GONE
@@ -404,11 +413,16 @@ class MainActivity : AppCompatActivity() {
         binding.statusDot.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, color))
     }
 
+    private fun refreshDrawerWhileOpen() {
+        handler.removeCallbacks(refreshDrawerRunnable)
+        if (visible && binding.root.isDrawerVisible(GravityCompat.START)) refreshDrawerRunnable.run()
+    }
+
     private fun updateDeviceListUI() {
         val devices = SyncService.discoveredDevices
         val pendingFiles = Prefs.outboxDir(this)?.listFiles()?.filter { it.isFile && !it.name.startsWith(".") } ?: emptyList()
 
-        // Polled every second while visible; only rebuild when something changed.
+        // Polled every second while the drawer is open; only rebuild when something changed.
         val signature = devices.keys.sorted().joinToString("|") + "#" +
             pendingFiles.joinToString("|") { "${it.name}:${it.length()}" }
         if (signature == lastDeviceListSignature) return
@@ -598,6 +612,11 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {}
     }
 
+    private fun showTrackpad(show: Boolean) {
+        binding.overlayTrackpad.visibility = if (show) View.VISIBLE else View.GONE
+        Power.lowLatencyWifi(show)
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun setupTrackpadGestures() {
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
@@ -778,8 +797,11 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         visible = true
         lastDeviceListSignature = null
-        handler.post(checkFolderRunnable)
+        refreshDrawerWhileOpen()
+        SyncService.setUiVisible(true)
+        if (binding.overlayTrackpad.visibility == View.VISIBLE) Power.lowLatencyWifi(true)
         showConnectionStatus(MacSession.status)
+        if (!MacSession.isConnected) MacSession.reconnectNow()
         // A natural moment to retry files the Mac didn't answer about earlier.
         if (MacSession.isConnected && !MacSession.macHasAdb) FileTransferService.drainOutbox(this)
     }
@@ -787,7 +809,9 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         visible = false
-        handler.removeCallbacks(checkFolderRunnable)
+        SyncService.setUiVisible(false)
+        Power.lowLatencyWifi(false)
+        handler.removeCallbacks(refreshDrawerRunnable)
     }
 
     override fun onDestroy() {
@@ -798,7 +822,7 @@ class MainActivity : AppCompatActivity() {
             FileTransferService.moveApprovalToNotification(id)
         }
         approvalDialogs.clear()
-        handler.removeCallbacks(checkFolderRunnable)
+        handler.removeCallbacks(refreshDrawerRunnable)
         clipboard.removePrimaryClipChangedListener(clipboardListener)
         // Networking keeps running in SyncService; detach this Activity's UI
         // callbacks so it can be collected and prompts fall back to notifications.

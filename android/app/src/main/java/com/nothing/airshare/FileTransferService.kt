@@ -74,6 +74,8 @@ object FileTransferService {
     @Volatile var approvalNotifier: ((id: Int, sender: String, fileName: String, fileSize: Long) -> Unit)? = null
     @Volatile var approvalCancel: ((id: Int) -> Unit)? = null
     @Volatile var resultNotifier: ((title: String, text: String) -> Unit)? = null
+    /** Called with the address of every device that connects to us. */
+    @Volatile var onIncoming: ((ip: String) -> Unit)? = null
 
     private class PendingApproval(val sender: String, val fileName: String, val size: Long, val answer: (Boolean) -> Unit)
     private val pendingApprovals = ConcurrentHashMap<Int, PendingApproval>()
@@ -166,6 +168,8 @@ object FileTransferService {
     private fun handleIncomingConnection(socket: Socket) {
         val ctx = appContext
         val ip = socket.inetAddress?.hostAddress ?: "?"
+        Power.hold(Proto.HANDSHAKE_TIMEOUT_MS.toLong())
+        if (socket.inetAddress?.isLoopbackAddress == false) onIncoming?.invoke(ip)
         try {
             socket.use {
                 if (ctx == null) return
@@ -180,7 +184,7 @@ object FileTransferService {
                     return
                 }
                 throttle.success(ip)
-                receiveOffer(ctx, channel)
+                Power.duringTransfer { receiveOffer(ctx, channel) }
             }
         } catch (e: VersionException) {
             Log.d(TAG, "Refused a pre-v2.11 sender at $ip")
@@ -387,7 +391,7 @@ object FileTransferService {
                 }
                 sendExecutor.execute {
                     try {
-                        action(app, source)
+                        Power.duringTransfer { action(app, source) }
                     } catch (e: Exception) {
                         Log.e(TAG, "Transfer of ${source.name} failed", e)
                         updateStatus("Couldn't send ${source.name}: ${e.message}")
@@ -531,7 +535,7 @@ object FileTransferService {
                 if (!file.renameTo(claimed)) continue
                 var keep = true
                 try {
-                    val result = tryMac(app, Source.of(claimed, file.name)) ?: break
+                    val result = Power.duringTransfer { tryMac(app, Source.of(claimed, file.name)) } ?: break
                     report(file.name, "your Mac", result)
                     keep = !isFinal(result)
                     if (keep) break  // the Mac is busy or unattended: try again on the next connection
