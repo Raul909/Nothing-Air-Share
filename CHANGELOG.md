@@ -3,6 +3,67 @@
 All notable changes to **Nothing AirShare**. The newest build is always on the
 [Releases page](https://github.com/Raul909/Nothing-Air-Share/releases/latest).
 
+## v2.13.0 — Lighter on Both Batteries
+
+> Update both apps for the full effect. v2.12 and v2.13 work together, but the
+> savings that need both sides (rare pings, reconnecting on call) only apply once
+> both are on v2.13.
+
+**Phone app: battery**
+- The phone can sleep again. AirShare used to hold a wake lock and a low-latency
+  Wi-Fi lock for as long as it ran. Now it stays awake only for the moment it
+  takes to handle a message, and for transfers and Find Phone. In a 7-minute
+  test in Android's deep Doze mode it held the phone awake for 2 seconds instead
+  of the whole time, and copies from the Mac still arrived
+- With the screen off, the connection is checked every 3 minutes instead of every
+  15 seconds, and a missing Mac is looked for less and less often (up to every
+  5 minutes). Picking up the phone tries again at once
+- Searching for nearby devices stops once the Mac is connected and the app is
+  closed, and while the screen is off
+- Low-latency Wi-Fi is on only while the trackpad is open
+- The list of nearby devices is refreshed only while the menu is open, and the
+  notification only when its text changes
+
+**Phone app: ADB bridge**
+- Android now tells the bridge about clipboard changes, so copies reach the Mac
+  right away. It used to look every 0.4 seconds
+- Do Not Disturb is read directly instead of starting a `settings` process every
+  5 seconds. Over an idle minute on a test phone (emulator) the bridge's CPU time
+  fell from about 0.26 s to 0.01 s or less, and it sends nothing while nothing
+  happens
+
+**Phone app: size and privacy**
+- The APK is now an optimised, non-debuggable release build: 2.2 MB instead of
+  7.1 MB. It has the same signature, so it installs over the previous version
+- The pairing PIN and the app's id are no longer included in cloud backups or
+  copied to a new phone; pair a new phone with the PIN
+
+**Mac app: battery**
+- Focus changes are reported by macOS instead of starting a `defaults` process
+  every 5 seconds, and the ADB server reports devices instead of an `adb` process
+  every 10–15 seconds. Over two minutes on an untouched Mac with no phone
+  connected, the background work went from 32 started processes to none, and from
+  about 0.5 s of CPU time to 0.02 s
+- The clipboard is checked 4 times a second while you use the Mac, once a second
+  after 30 seconds without input, and every 3 seconds after 10 minutes
+- Connections are only pinged when they have been quiet
+
+**Connection**
+- Before the Mac sleeps it signs off, so the phone doesn't hold on to a dead
+  connection. When it wakes up, or has something for a phone that isn't connected,
+  it calls the phone, which reconnects within a few seconds
+- When you pick up the phone or change networks, a dead connection is found within
+  about 8 seconds; it could take 45 before
+- The Mac no longer goes to sleep on its own in the middle of a file transfer
+- **Find Phone** also works when the phone isn't connected at that moment, as long
+  as it's on the same network
+
+**Fixes**
+- A copy sent over ADB just after **Clipboard Sync** was switched off on the phone
+  is no longer applied
+- Devices that left the network while the app was in the background no longer stay
+  in the nearby list
+
 ## v2.12.0 — Mac App Download & Easy-to-Read Text
 
 **Mac app**

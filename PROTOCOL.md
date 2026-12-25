@@ -77,14 +77,24 @@ closed. Max body: 16 MiB.
 ## Session messages (purpose 1)
 
 The phone is always the client. Its first frame is `hello`; the Mac answers with
-its own `hello`. Either side sends `ping` every 15 s and drops a session that has
-been silent for 45 s.
+its own `hello`.
+
+**Keep-alive.** Any message shows that the other side is there, so a `ping` is sent
+only after a quiet spell: 15 s on the Mac, 20 s on the phone. A side that gets no
+answer within 30 s drops the session (8 s on the phone when the screen has just been
+turned on or the network has changed). While the phone's screen is off and both
+sides know `idle`, the quiet spell is 180 s on the Mac and 200 s on the phone, so
+the phone can sleep. The phone counts the time to answer only while it is awake.
+
+Versions before v2.13 ping every 15 s and drop a session after 45 s of silence;
+they get the short intervals.
 
 | `type` | From | Fields |
 |---|---|---|
-| `hello` | both | `name`, `app` (version); phone adds `id` (stable install id), `filePort`, `clipSync`; Mac adds `adb` |
+| `hello` | both | `name`, `app` (version); phone adds `id` (stable install id), `filePort`, `clipSync`; Mac adds `adb` and, from v2.13, `idle: true` (it understands `idle`) |
 | `status` | Mac | `adb` — the Mac also reaches *this* phone over ADB (compared by install id) |
 | `prefs` | phone | `clipSync` |
+| `idle` | phone | `on` — the screen is off. Sent on every change, and after `hello` if it is off; only to a Mac that announced `idle` |
 | `clip` | both | `format` (`text` or `image/png`), `data` (text, or base64 PNG), `id` (sender's SHA-256 of the content), optional `age` (ms since it was copied) |
 | `clip_ack` | both | `id` — echoed for every `clip` received, applied or not |
 | `dnd` | both | `on` |
@@ -102,6 +112,20 @@ sent clip stays pending until its `clip_ack` arrives and is re-sent, with its
 `age`, after a reconnect; a clip carrying `age` only applies if it is newer than
 the receiver's own latest copy, and copies older than 5 minutes are dropped. The
 Mac treats whatever is on its pasteboard at startup as old.
+
+## Knocking
+
+A phone with its screen off retries only every few minutes. When the Mac wakes up,
+starts, or has something for a phone that isn't connected, it *knocks*: it opens a
+TCP connection to the phone's file port and closes it without sending anything.
+
+A phone (v2.13+) without a session takes any incoming connection as a reason to
+look for the Mac right away, at the addresses it knows and at the one that knocked
+(unless a Manual Mac IP is set). A knock carries no authority: the phone still runs
+the normal handshake, in which the other side has to prove it knows the PIN. Knocks
+count at most once every 10 s, and after one that led to a wrong PIN they are
+ignored for 10 minutes, so knocking can't be used to try PINs faster. Older phones
+just see a connection that ended.
 
 ## File transfer (purpose 2)
 
@@ -134,9 +158,14 @@ When wireless/USB ADB is connected the Mac also:
   (Android 10+ blocks that for apps). If it can't start, a plain shell script
   takes over.
 
+From v2.13 the Mac starts ShellBridge with the argument `quiet`: it then sends
+nothing while nothing happens, and the Mac sends `PING` when it wants to know
+whether the link still works. Without the argument it sends `TICK` every ~5 s,
+which older Mac apps rely on. `CAPS:PING` tells the Mac that `PING` is understood.
+
 ShellBridge lines:
 
 | Direction | Line |
 |---|---|
-| phone → Mac | `READY` · `TICK` (every ~5 s) · `CLIP:<age ms>:<base64>` · `CLIPSYNC:<0\|1>` · `FOCUS:<zen mode>` · `FILE:<size>:<name>` · `ACK:<id>` · `SETERR:<id>` · `ERR:<message>` |
-| Mac → phone | `SET:<age ms, or -1>:<id>:<base64>` — with an age, a newer clip already on the phone is kept (still `ACK`ed) |
+| phone → Mac | `READY` · `CAPS:PING` · `TICK` (not with `quiet`) · `PONG` · `CLIP:<age ms>:<base64>` · `CLIPSYNC:<0\|1>` · `FOCUS:<zen mode>` · `FILE:<size>:<name>` · `ACK:<id>` · `SETERR:<id>` · `ERR:<message>` |
+| Mac → phone | `SET:<age ms, or -1>:<id>:<base64>` — with an age, a newer clip already on the phone is kept (still `ACK`ed) · `PING` |

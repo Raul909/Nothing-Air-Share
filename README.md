@@ -11,9 +11,9 @@
 **Seamless file sharing and two-way clipboard sync between iPhone, Mac and Nothing Phone, with no app to install on the iPhone.**
 
 <p align="center">
-  <a href="https://github.com/Raul909/Nothing-Air-Share/releases/latest/download/NothingAirShare.apk"><img alt="Download Latest APK" src="apk/download_latest.svg?v=2.12.0"></a>
+  <a href="https://github.com/Raul909/Nothing-Air-Share/releases/latest/download/NothingAirShare.apk"><img alt="Download Latest APK" src="apk/download_latest.svg?v=2.13.0"></a>
   &nbsp;
-  <a href="https://github.com/Raul909/Nothing-Air-Share/releases/latest/download/NothingAirShare.dmg"><img alt="Download Mac App" src="apk/download_mac.svg?v=2.12.0"></a>
+  <a href="https://github.com/Raul909/Nothing-Air-Share/releases/latest/download/NothingAirShare.dmg"><img alt="Download Mac App" src="apk/download_mac.svg?v=2.13.0"></a>
 </p>
 
 <p align="center">
@@ -36,9 +36,11 @@ Apple keeps AirDrop and Universal Clipboard locked to Apple devices, so your **N
 - 🔔 **Find My Phone**, 🌙 **Focus / DND sync**, and 🔋 **live battery** in the menu bar
 - 🔐 **Paired & encrypted**: devices pair with a PIN that never crosses the network; everything between them is end-to-end encrypted
 - 🧩 **Never loses your stuff**: checksummed transfers, automatic Wi‑Fi ↔ ADB fallback, and anything sent while offline is delivered later
+- 🪫 **Easy on the battery**: both apps stay idle until there is something to do
 - 🔠 **Easy to read**: text size up to 175% on top of your phone's own font size, and a plain easy-to-read font
 
-> New here? **[Install the phone app](#-install-the-android-companion-app)**, then **[install the Mac app](#-install-the-mac-app)**.
+**New here?** [Install the phone app](#-install-the-android-companion-app) → [install the Mac app](#-install-the-mac-app) → [connect them](#-connect-your-nothing-phone).
+**More:** [How to use](#-how-to-use) · [Battery](#-battery) · [Troubleshooting](#-troubleshooting) · [Development](#-development) · [What's new](#-whats-new)
 
 ---
 
@@ -61,7 +63,7 @@ Apple keeps AirDrop and Universal Clipboard locked to Apple devices, so your **N
     │                    │                   │                      │
     │  NothingAirShare   │                   │  No app required:    │
     │  companion app     │                   │  uses native AirDrop │
-    │  (APK v2.12.0)     │                   │  & Universal         │
+    │                    │                   │  & Universal         │
     │                    │                   │  Clipboard           │
     └────────────────────┘                   └──────────────────────┘
 ```
@@ -82,13 +84,13 @@ tunnel instead. The wire protocol is documented in **[PROTOCOL.md](PROTOCOL.md)*
 
 1. Download the latest version on your phone:
 
-   [![Download Latest APK](apk/download_latest.svg?v=2.12.0)](https://github.com/Raul909/Nothing-Air-Share/releases/latest/download/NothingAirShare.apk)
+   [![Download Latest APK](apk/download_latest.svg?v=2.13.0)](https://github.com/Raul909/Nothing-Air-Share/releases/latest/download/NothingAirShare.apk)
 
    **Previous version:**
-   [![v2.11.0](apk/version_v2.11.0.svg?v=2.11.0)](https://github.com/Raul909/Nothing-Air-Share/releases/download/v2.11.0/NothingAirShare.apk)
+   [![v2.12.0](apk/version_v2.12.0.svg?v=2.12.0)](https://github.com/Raul909/Nothing-Air-Share/releases/download/v2.12.0/NothingAirShare.apk)
 
 2. Open the downloaded file and tap **Install** (you may need to allow "Install unknown apps" for your browser)
-3. Open **Nothing AirShare** once to start background sync
+3. Open **Nothing AirShare** once to start background sync, and allow it to run in the background when it asks
 
 Already connected over ADB? `adb install -r NothingAirShare.apk` works too.
 
@@ -102,7 +104,7 @@ Needs macOS 12 Monterey or later on an Apple Silicon Mac (M1 or newer). On an In
 
 1. Download **NothingAirShare.dmg**:
 
-   [![Download Mac App](apk/download_mac.svg?v=2.12.0)](https://github.com/Raul909/Nothing-Air-Share/releases/latest/download/NothingAirShare.dmg)
+   [![Download Mac App](apk/download_mac.svg?v=2.13.0)](https://github.com/Raul909/Nothing-Air-Share/releases/latest/download/NothingAirShare.dmg)
 
 2. Open it and drag **Nothing AirShare** into **Applications**.
 3. Open **Nothing AirShare** from Applications. A **dot (`⚫️`)** appears in your menu bar; click it to open the panel.
@@ -159,7 +161,7 @@ The phone finds the Mac on its own over Bonjour. If your router blocks discovery
 | Direction | How |
 |---|---|
 | **Mac → Phone** | Copy anything on your Mac (`Cmd+C`): text **and images** land on your phone's clipboard. Click the **Clipboard** card in the panel to send the current clipboard again. |
-| **Phone → Mac (ADB connected)** | Copy text in any app: it's on your Mac within about half a second, even with AirShare closed. |
+| **Phone → Mac (ADB connected)** | Copy text in any app: it's on your Mac almost instantly, even with AirShare closed. |
 | **Phone → Mac (Wi‑Fi only)** | Android 10+ only lets the app on screen read the clipboard, so tap **Send clipboard** on the AirShare notification, choose **Send to Mac** in the text-selection menu, share text to AirShare, or just open the app. |
 | **iPhone → Phone** | Copy on iPhone → Universal Clipboard syncs to the Mac → the Mac forwards it to the phone |
 | **Clipboard History** | Click `⚫️` → **Clipboard History** → click any of the last 3 items to restore it (and send it to the phone) |
@@ -230,6 +232,19 @@ Details: [PROTOCOL.md](PROTOCOL.md).
 
 ---
 
+## 🪫 Battery
+
+There is nothing to set up. Both apps wait for something to happen instead of checking for it over and over:
+
+- **Phone, screen off:** AirShare lets the phone sleep and only wakes it for a moment when the Mac sends something. It checks the connection every few minutes and looks for nearby devices only while you're using the phone.
+- **Phone, in use:** Wi‑Fi runs at full speed only while a file is moving or the trackpad is open.
+- **Mac:** Focus, ADB devices and phone clipboard changes are reported by the system. While nobody touches the Mac, its clipboard is checked less often.
+- **Mac asleep:** AirShare signs off before the Mac sleeps and calls the phone back when it wakes. It keeps the Mac awake only until a running transfer is done.
+
+For the full effect, update both apps. v2.12 and v2.13 work together, but an old Mac app connected over ADB still needs the phone to stay awake.
+
+---
+
 ## 🩺 Troubleshooting
 
 | Symptom | Fix |
@@ -240,6 +255,7 @@ Details: [PROTOCOL.md](PROTOCOL.md).
 | **UPDATE MAC APP** on the phone, or *"Your phone's AirShare app is out of date"* on the Mac | Install the latest version on both sides |
 | Phone never shows **CONNECTED** | Your router may block Bonjour or device-to-device traffic. Connect over ADB (the phone then reaches the Mac through the ADB tunnel), or set **☰ → Settings → Manual Mac IP** |
 | Mac says another app is using AirShare's port | AirShare has already moved to a free port and phones follow automatically. With a Manual Mac IP, enter the port from that notification as the phone's *Mac Command Port*. |
+| Copies reach the phone late, or it keeps disconnecting while locked | On the phone: **Settings → Apps → Nothing AirShare → Battery → Unrestricted** (names vary by Android version) |
 | Copying on the phone doesn't reach the Mac | Connect over ADB for automatic background sync. Without ADB, Android only allows it from the foreground: use **Send clipboard** on the notification or **Send to Mac** in the text-selection menu. |
 | Trackpad or media keys don't work | Allow **Nothing AirShare** in System Settings → Privacy & Security → **Accessibility**. After an update, remove it from that list and add it again. |
 | Mac Focus doesn't change the phone's DND (Wi‑Fi only) | Turn on **Focus / Do Not Disturb Sync** in the phone's Settings and grant *Do Not Disturb access* |
@@ -257,23 +273,25 @@ mac/build.sh dmg
 # Mac tests: protocol + daemon (uses a throwaway HOME, touches nothing real)
 .venv/bin/python3 -m unittest discover tests      # .venv is created by mac/build.sh
 
-# Android: protocol tests (incl. live interop with the Python side) and the APK
+# Android: unit tests (incl. live interop with the Python side) and the APK
 cd android
-NAS_INTEROP_PYTHON=../.venv/bin/python3 ./gradlew testDebugUnitTest assembleDebug
+NAS_INTEROP_PYTHON=../.venv/bin/python3 ./gradlew testDebugUnitTest assembleRelease
 ```
+
+The APK lands in `android/app/build/outputs/apk/release/`. It is signed with your local debug key, so uninstall the released app before installing your own build.
 
 `setup_mac.command` builds the Mac app from source and installs it into `/Applications` (it also works on Intel Macs).
 The Mac (`airshare_proto.py`) and the phone (`proto/Proto.kt`) implement the same protocol and check the same test vectors, so change both together.
 
 ---
 
-## 📋 Changelog
+## 📋 What's New
 
-### v2.12.0 — Mac App Download & Easy-to-Read Text
-- **The Mac app is a DMG now:** download, drag to Applications, done. No Homebrew, Python or Terminal needed; **Connect ADB** downloads Google's ADB for you when you want it.
-- **Text size for everyone:** six sizes up to 175% that scale *all* text in the phone app (on top of the phone's own font size), an **Easy-to-read font**, an **Aa** shortcut, and layouts that grow with the text instead of cutting it off.
-- **Readable light theme:** cards, icons and dialogs follow the light theme instead of staying dark.
-- **Works alongside LocalSend:** AirShare moved from port 53317, which LocalSend also uses, to 53340, so both run side by side. If another app ever takes the port, the Mac moves to a free one and phones follow.
+### v2.13.0 — Lighter on Both Batteries
+- **The phone can sleep again:** AirShare no longer keeps the processor and Wi‑Fi awake around the clock. Copies from the Mac still arrive while the screen is off.
+- **A quieter Mac app:** it reacts to Focus, ADB and clipboard changes instead of starting helper processes every few seconds.
+- **Faster to come back:** the Mac calls the phone when it wakes up, and a dead connection is noticed within seconds of picking the phone up.
+- **Smaller phone app:** the download went from 7 MB to 2 MB.
 
 *Full history: [CHANGELOG.md](CHANGELOG.md)*
 
