@@ -18,8 +18,8 @@ All notable changes to **Nothing AirShare**. The newest build is always on the
 - With the screen off, the connection is checked every 3 minutes instead of every
   15 seconds, and a missing Mac is looked for less and less often (up to every
   5 minutes). Picking up the phone tries again at once
-- Searching for nearby devices stops once the Mac is connected and the app is
-  closed, and while the screen is off
+- Searching for nearby devices stops once the Mac is connected, and while the
+  screen is off; opening the menu with the device list starts it again
 - Low-latency Wi-Fi is on only while the trackpad is open
 - The list of nearby devices is refreshed only while the menu is open, and the
   notification only when its text changes

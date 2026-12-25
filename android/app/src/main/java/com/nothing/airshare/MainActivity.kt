@@ -415,7 +415,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshDrawerWhileOpen() {
         handler.removeCallbacks(refreshDrawerRunnable)
-        if (visible && binding.root.isDrawerVisible(GravityCompat.START)) refreshDrawerRunnable.run()
+        val open = visible && binding.root.isDrawerVisible(GravityCompat.START)
+        SyncService.setDeviceListVisible(open)
+        if (open) refreshDrawerRunnable.run()
     }
 
     private fun updateDeviceListUI() {
@@ -798,7 +800,6 @@ class MainActivity : AppCompatActivity() {
         visible = true
         lastDeviceListSignature = null
         refreshDrawerWhileOpen()
-        SyncService.setUiVisible(true)
         if (binding.overlayTrackpad.visibility == View.VISIBLE) Power.lowLatencyWifi(true)
         showConnectionStatus(MacSession.status)
         if (!MacSession.isConnected) MacSession.reconnectNow()
@@ -809,9 +810,8 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         visible = false
-        SyncService.setUiVisible(false)
+        refreshDrawerWhileOpen()  // stops it
         Power.lowLatencyWifi(false)
-        handler.removeCallbacks(refreshDrawerRunnable)
     }
 
     override fun onDestroy() {

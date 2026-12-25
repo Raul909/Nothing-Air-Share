@@ -70,12 +70,13 @@ class SyncService : Service(), NsdHelper.NsdListener {
         val discoveredDevices = ConcurrentHashMap<String, Device>()
         /** Invoked (on any thread) whenever the discovered-device set changes. */
         @Volatile var devicesChanged: (() -> Unit)? = null
-        @Volatile private var uiVisible = false
+        @Volatile private var deviceListVisible = false
         @Volatile private var instance: SyncService? = null
 
-        /** The app's screen (with its list of nearby devices) appeared or went away. */
-        fun setUiVisible(visible: Boolean) {
-            uiVisible = visible
+        /** The list of nearby devices (in the app's drawer) was opened or closed. */
+        fun setDeviceListVisible(visible: Boolean) {
+            if (deviceListVisible == visible) return
+            deviceListVisible = visible
             instance?.updateDiscovery()
         }
 
@@ -182,7 +183,7 @@ class SyncService : Service(), NsdHelper.NsdListener {
     /** Looking for devices keeps the Wi-Fi radio busy, so it only runs while the list
      *  is on screen, or while the phone is in use and the Mac still has to be found. */
     private fun discoveryWanted() =
-        uiVisible || (!MacSession.idle && !MacSession.isConnected && Prefs.manualMac(this) == null)
+        deviceListVisible || (!MacSession.idle && !MacSession.isConnected && Prefs.manualMac(this) == null)
 
     private fun updateDiscovery() {
         mainHandler.removeCallbacks(discoveryRunnable)
