@@ -3,20 +3,22 @@ package com.nothing.airshare
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.os.SystemClock
 import android.util.Log
 import java.net.InetAddress
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.atomic.AtomicBoolean
 
 class NsdHelper(context: Context, private val listener: NsdListener) {
     private val nsdManager = context.getSystemService(Context.NSD_SERVICE) as NsdManager
     private val serviceType = "_nothing-share._tcp."
     private var registrationListener: NsdManager.RegistrationListener? = null
-    private var discoveryListener: NsdManager.DiscoveryListener? = null
+    @Volatile private var discoveryListener: NsdManager.DiscoveryListener? = null
     private var registeredServiceName: String = "Nothing Phone Share"
 
-    private val resolveQueue = LinkedBlockingQueue<NsdServiceInfo>()
-    private val isResolving = AtomicBoolean(false)
+    // Android resolves one service at a time.
+    private val resolveQueue = ArrayDeque<NsdServiceInfo>()
+    private var resolvingSince = 0L  // 0 = not resolving
+
+    val isDiscovering: Boolean get() = discoveryListener != null
 
     interface NsdListener {
         fun onDeviceDiscovered(name: String, host: InetAddress, port: Int, isMac: Boolean)
@@ -76,13 +78,15 @@ class NsdHelper(context: Context, private val listener: NsdListener) {
             }
 
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                if (discoveryListener !== this) return
                 if (serviceInfo.serviceType == serviceType && serviceInfo.serviceName != registeredServiceName) {
-                    resolveQueue.add(serviceInfo)
+                    synchronized(resolveQueue) { resolveQueue.addLast(serviceInfo) }
                     resolveNext()
                 }
             }
 
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
+                if (discoveryListener !== this) return
                 Log.d("NSD", "Service lost: ${serviceInfo.serviceName}")
                 this@NsdHelper.listener.onDeviceRemoved(serviceInfo.serviceName)
             }
@@ -96,33 +100,30 @@ class NsdHelper(context: Context, private val listener: NsdListener) {
         }
     }
 
-    /**
-     * Wi-Fi came back: start discovery again. A start that failed earlier (Wi-Fi
-     * off at boot) used to leave the phone unable to find the Mac for good.
-     */
-    fun restartDiscovery() {
-        discoveryListener?.let {
-            try { nsdManager.stopServiceDiscovery(it) } catch (e: Exception) { Log.d("NSD", "stop: ${e.message}") }
-        }
+    fun stopDiscovery() {
+        val listener = discoveryListener ?: return
         discoveryListener = null
-        resolveQueue.clear()
-        isResolving.set(false)
-        discoverServices()
+        synchronized(resolveQueue) { resolveQueue.clear() }
+        try {
+            nsdManager.stopServiceDiscovery(listener)
+        } catch (e: Exception) {
+            Log.d("NSD", "stop: ${e.message}")
+        }
     }
 
     @Suppress("DEPRECATION")
     private fun resolveNext() {
-        if (!isResolving.compareAndSet(false, true)) return
-        val serviceInfo = resolveQueue.poll()
-        if (serviceInfo == null) {
-            isResolving.set(false)
-            return
+        val serviceInfo = synchronized(resolveQueue) {
+            // A resolve can get lost with the network: don't wait for it forever.
+            if (resolvingSince != 0L && SystemClock.elapsedRealtime() - resolvingSince < RESOLVE_TIMEOUT_MS) return
+            val next = resolveQueue.removeFirstOrNull()
+            resolvingSince = if (next != null) SystemClock.elapsedRealtime() else 0L
+            next ?: return
         }
         val resolveListener = object : NsdManager.ResolveListener {
             override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
                 Log.e("NSD", "Resolve failed: $errorCode")
-                isResolving.set(false)
-                resolveNext()
+                resolveDone()
             }
 
             override fun onServiceResolved(resolved: NsdServiceInfo) {
@@ -134,17 +135,20 @@ class NsdHelper(context: Context, private val listener: NsdListener) {
                     Log.d("NSD", "Resolved ${resolved.serviceName} at $host:${resolved.port} (${if (isMac) "Mac" else "phone"})")
                     listener.onDeviceDiscovered(resolved.serviceName, host, resolved.port, isMac)
                 }
-                isResolving.set(false)
-                resolveNext()
+                resolveDone()
             }
         }
         try {
             nsdManager.resolveService(serviceInfo, resolveListener)
         } catch (e: Exception) {
             Log.e("NSD", "Resolve exception: ${e.message}")
-            isResolving.set(false)
-            resolveNext()
+            resolveDone()
         }
+    }
+
+    private fun resolveDone() {
+        synchronized(resolveQueue) { resolvingSince = 0L }
+        resolveNext()
     }
 
     fun stop() {
@@ -153,13 +157,11 @@ class NsdHelper(context: Context, private val listener: NsdListener) {
         } catch (e: Exception) {
             Log.e("NSD", "Unregister failed: ${e.message}")
         }
-        try {
-            discoveryListener?.let { nsdManager.stopServiceDiscovery(it) }
-        } catch (e: Exception) {
-            Log.e("NSD", "Stop discovery failed: ${e.message}")
-        }
         registrationListener = null
-        discoveryListener = null
-        resolveQueue.clear()
+        stopDiscovery()
+    }
+
+    private companion object {
+        const val RESOLVE_TIMEOUT_MS = 10_000L
     }
 }

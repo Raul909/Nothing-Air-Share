@@ -39,6 +39,8 @@ class ClipboardReceiver : BroadcastReceiver() {
                 Log.d(TAG, "Find Phone requested but disabled in settings.")
                 return
             }
+            Power.init(context)
+            Power.hold(20_000)  // until the alarm has stopped and its volume is restored
             try {
                 activeRingtone?.let { if (it.isPlaying) it.stop() }
                 val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager

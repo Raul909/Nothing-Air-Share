@@ -32,8 +32,18 @@ import kotlin.concurrent.thread
  */
 object MacSession {
     private const val TAG = "MacSession"
-    private const val HEARTBEAT_MS = 15_000L
-    private const val TIMEOUT_MS = 45_000
+    /** Ping after this much silence. The Mac does the same a little earlier, so
+     *  normally only one side has to — and rarely while the screen is off. */
+    private const val HEARTBEAT_MS = 20_000L
+    private const val IDLE_HEARTBEAT_MS = 200_000L
+    private const val PONG_TIMEOUT_MS = 30_000L
+    /** For when someone just picked the phone up, or the network changed. */
+    private const val QUICK_PONG_MS = 8_000L
+    private const val HELLO_TIMEOUT_MS = 15_000
+    /** The heartbeat finds dead links; this is only a backstop. */
+    private const val BACKSTOP_TIMEOUT_MS = 600_000
+    private const val KNOCK_INTERVAL_MS = 10_000L
+    private const val KNOCK_BLOCK_MS = 600_000L
 
     enum class Status { NOT_PAIRED, SEARCHING, CONNECTED, WRONG_PIN, LOCKED_OUT, MAC_OUTDATED }
 
@@ -52,11 +62,21 @@ object MacSession {
     /** The Mac is also linked over ADB (so it pulls queued files itself). */
     @Volatile var macHasAdb = false
         private set
+    /** The screen is off: ping and retry rarely, and let the phone sleep. */
+    @Volatile var idle = false
+        private set
+    /** The Mac (v2.13+) understands that, and leaves a sleeping phone alone. */
+    @Volatile private var macKnowsIdle = false
     @Volatile var currentTarget: Target? = null
         private set
     @Volatile private var lastGood: Target? = null
     @Volatile private var channel: SecureChannel? = null
-    @Volatile private var lastRx = 0L
+    @Volatile private var heartbeat = newHeartbeat()
+    private val heartbeatSignal = Object()
+    /** Whoever last opened a connection to us while the Mac was away (see [onKnock]). */
+    @Volatile private var knocker: Target? = null
+    @Volatile private var lastKnock = -KNOCK_INTERVAL_MS
+    @Volatile private var knocksBlockedUntil = 0L
 
     // All writes run on one thread, so any caller (including the UI thread from
     // the trackpad) can send without NetworkOnMainThreadException. When the
@@ -69,6 +89,7 @@ object MacSession {
     // Bumped on every start()/stop(); a loop only runs while its generation is current.
     @Volatile private var generation = 0
     private val retrySignal = Object()
+    private var retryRequested = false  // guarded by retrySignal
     private val main = Handler(Looper.getMainLooper())
 
     /** UI listener, called on the main thread. */
@@ -109,11 +130,47 @@ object MacSession {
 
     /** Skip the remaining backoff (network came back, a Mac was discovered…). */
     fun reconnectNow() {
-        synchronized(retrySignal) { retrySignal.notifyAll() }
+        synchronized(retrySignal) {
+            retryRequested = true  // kept if the loop is busy with an attempt right now
+            retrySignal.notifyAll()
+        }
+    }
+
+    /** Is the Mac still there? Reconnects if it isn't, or if we weren't connected. */
+    fun checkNow() {
+        if (isConnected) probe(QUICK_PONG_MS) else reconnectNow()
+    }
+
+    /** The screen went off or came on. */
+    fun setIdle(value: Boolean) {
+        if (idle == value) return
+        idle = value
+        if (macKnowsIdle) sendIdle()
+        if (!value) checkNow()
+    }
+
+    /**
+     * Someone on the network connected to our file server. When we aren't connected
+     * that may be the Mac asking us to come back — it "knocks" when it wakes up or
+     * has something for us, because we retry only rarely while the screen is off.
+     * Its address may be new, so it is tried too; it still has to prove it knows the
+     * PIN, and a knock that leads to a wrong PIN blocks knocking for a while.
+     */
+    fun onKnock(ip: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastKnock < KNOCK_INTERVAL_MS) return
+        lastKnock = now
+        if (!isConnected) {
+            if (now < knocksBlockedUntil) return
+            Power.hold(KNOCK_INTERVAL_MS)
+            knocker = Target(ip, lastGood?.takeIf { !it.tunnel }?.port ?: Prefs.MAC_PORT, "Knock")
+        }
+        checkNow()
     }
 
     /** PIN or manual IP changed: drop the current session and connect again. */
     fun restart() {
+        knocksBlockedUntil = 0L
         closeChannel()
         reconnectNow()
     }
@@ -121,7 +178,7 @@ object MacSession {
     private fun isCurrent(gen: Int) = running && gen == generation
 
     /** Where the Mac might be, best guess first. */
-    fun candidates(ctx: Context): List<Target> {
+    fun candidates(ctx: Context, knock: Target? = null): List<Target> {
         val list = LinkedHashSet<Target>()
         val manual = Prefs.manualMac(ctx)
         val discovered = SyncService.discoveredDevices.entries
@@ -130,7 +187,11 @@ object MacSession {
         val tunnel = Target("127.0.0.1", Prefs.ADB_TUNNEL_PORT, "ADB", tunnel = true)
         val all = if (manual != null) listOf(Target(manual.first, manual.second, "Manual IP")) + tunnel
                   else discovered + tunnel
-        lastGood?.let { if (it in all) list += it }
+        // With a manual IP only that Mac counts. Otherwise the last one that worked
+        // is worth a try even if it isn't on the discovered list (discovery pauses
+        // while the screen is off).
+        lastGood?.let { if (manual == null || it in all) list += it }
+        knock?.let { if (manual == null) list += it }
         list += all
         return list.toList()
     }
@@ -144,7 +205,7 @@ object MacSession {
     }
 
     private fun runLoop(gen: Int) {
-        var backoff = 1000L
+        val backoff = Backoff()
         var closedStreak = 0
         while (isCurrent(gen)) {
             val ctx = appContext ?: return
@@ -165,7 +226,8 @@ object MacSession {
             var sawBusy = false
             var sawClosed = false
             var established = false
-            for (t in candidates(ctx)) {
+            val knock = knocker.also { knocker = null }
+            for (t in candidates(ctx, knock)) {
                 if (!isCurrent(gen)) break
                 try {
                     if (serve(gen, t, secret)) {
@@ -174,7 +236,10 @@ object MacSession {
                     }
                 } catch (e: AuthException) {
                     Log.w(TAG, "$t: PIN mismatch")
-                    sawAuth = true
+                    // Each attempt lets the other side test one PIN: don't let
+                    // knocking make those come any faster.
+                    if (knock != null) knocksBlockedUntil = SystemClock.elapsedRealtime() + KNOCK_BLOCK_MS
+                    if (t !== knock) sawAuth = true
                 } catch (e: BusyException) {
                     sawBusy = true
                 } catch (e: VersionException) {
@@ -189,8 +254,9 @@ object MacSession {
             }
             if (!isCurrent(gen)) break
             if (established) {
-                backoff = 1000L
+                backoff.reset()
                 closedStreak = 0
+                if (idle) Power.hold(6_000)  // long enough for one try at getting back
                 waitForRetry(1000)
                 continue
             }
@@ -202,12 +268,14 @@ object MacSession {
                 else -> Status.SEARCHING
             })
             val penalised = sawAuth || sawBusy
-            waitForRetry(if (penalised) maxOf(backoff, 30_000L) else backoff)
-            backoff = (backoff * 2).coerceAtMost(if (penalised) 300_000L else 15_000L)
+            // Being called back is a good reason to try eagerly again — unless the
+            // Mac turned us away.
+            if (waitForRetry(backoff.nextDelay(idle, penalised)) && !penalised) backoff.reset()
         }
     }
 
-    /** Connect, authenticate and serve one session. True if one was established. */
+    /** Connect, authenticate and serve one session. True if one was established
+     *  (the Mac answered our hello; it hangs up instead while it goes to sleep). */
     private fun serve(gen: Int, target: Target, secret: Proto.PinSecret): Boolean {
         val ctx = appContext ?: return false
         val socket = Socket()
@@ -216,7 +284,7 @@ object MacSession {
             socket.tcpNoDelay = true
             socket.connect(InetSocketAddress(target.host, target.port), if (target.tunnel) 1500 else 4000)
             val ch = Proto.clientHandshake(socket, secret, Proto.PURPOSE_SESSION)
-            socket.soTimeout = TIMEOUT_MS
+            socket.soTimeout = HELLO_TIMEOUT_MS
             // The Mac expects hello first: write it before the channel is published,
             // so a trackpad event sent from the UI can't sneak in ahead of it.
             ch.sendJson(JSONObject()
@@ -228,21 +296,17 @@ object MacSession {
                 .put("clipSync", Prefs.clipSync(ctx)))
             synchronized(this) {
                 if (!isCurrent(gen)) return false
+                heartbeat = newHeartbeat()
                 channel = ch
                 currentTarget = target
             }
-            established = true
-            lastRx = SystemClock.elapsedRealtime()
             macHasAdb = false
-            lastGood = target
-            Log.d(TAG, "Connected to the Mac via $target")
-            setStatus(Status.CONNECTED)
-            startHeartbeat(ch)
-            onConnected?.invoke()
+            macKnowsIdle = false
             try {
                 while (isCurrent(gen) && channel === ch) {
                     val frame = ch.recv()
-                    lastRx = SystemClock.elapsedRealtime()
+                    if (idle) Power.hold(1_000)  // the packet woke us only for an instant
+                    heartbeat.heard()
                     if (frame.type != Proto.FRAME_JSON) continue
                     val msg = try {
                         frame.json()
@@ -255,11 +319,21 @@ object MacSession {
                     } catch (e: Exception) {
                         Log.e(TAG, "Error handling ${msg.optString("type")}", e)
                     }
+                    if (!established && msg.optString("type") == "hello") {
+                        established = true
+                        socket.soTimeout = BACKSTOP_TIMEOUT_MS
+                        lastGood = target
+                        Log.d(TAG, "Connected to the Mac via $target")
+                        setStatus(Status.CONNECTED)
+                        startHeartbeat(ch)
+                        onConnected?.invoke()
+                        onMacInfo?.invoke()
+                    }
                 }
             } catch (e: IOException) {
                 Log.d(TAG, "Session ended: ${e.message}")
             }
-            return true
+            return established
         } finally {
             synchronized(this) {
                 if (channel?.socket === socket) {
@@ -267,30 +341,51 @@ object MacSession {
                     currentTarget = null
                 }
             }
+            synchronized(heartbeatSignal) { heartbeatSignal.notifyAll() }  // its thread ends now
+            Power.stayAwake(false)
             try { socket.close() } catch (_: Exception) {}
             if (established && gen == generation && running) setStatus(Status.SEARCHING)
         }
     }
 
+    private fun newHeartbeat() = Heartbeat(SystemClock::elapsedRealtime, SystemClock::uptimeMillis)
+
     /** One heartbeat thread per connection; it ends as soon as that channel does. */
     private fun startHeartbeat(ch: SecureChannel) = thread(name = "MacSession-hb", isDaemon = true) {
-        while (channel === ch) {
-            try { Thread.sleep(HEARTBEAT_MS) } catch (_: InterruptedException) { return@thread }
-            if (channel !== ch) break
-            if (SystemClock.elapsedRealtime() - lastRx > TIMEOUT_MS) {
-                Log.d(TAG, "Heartbeat timeout — dropping the session")
-                ch.close()
-                break
+        while (true) {
+            val due = synchronized(heartbeatSignal) {
+                if (channel !== ch) return@thread
+                val limit = if (idle && macKnowsIdle) IDLE_HEARTBEAT_MS else HEARTBEAT_MS
+                heartbeat.due(limit).also { if (it > 0) heartbeatSignal.wait(it) }
             }
-            sendJson(JSONObject().put("type", "ping"))
+            when (due) {
+                Heartbeat.PING -> probe(PONG_TIMEOUT_MS)
+                Heartbeat.DEAD -> {
+                    Log.d(TAG, "No answer from the Mac — dropping the session")
+                    ch.close()
+                    return@thread
+                }
+            }
         }
     }
 
-    private fun waitForRetry(ms: Long) {
+    /** Ping the Mac; the heartbeat drops the session if no answer comes in time. */
+    private fun probe(timeoutMs: Long) {
+        val ping = synchronized(heartbeatSignal) {
+            heartbeat.expectAnswer(timeoutMs).also { heartbeatSignal.notifyAll() }
+        }
+        if (ping) sendJson(JSONObject().put("type", "ping"))
+    }
+
+    private fun sendIdle() = sendJson(JSONObject().put("type", "idle").put("on", idle))
+
+    /** True if someone asked for a retry meanwhile, false after [ms] of nothing. */
+    private fun waitForRetry(ms: Long): Boolean = synchronized(retrySignal) {
         try {
-            synchronized(retrySignal) { retrySignal.wait(ms) }
+            if (!retryRequested) retrySignal.wait(ms)
         } catch (_: InterruptedException) {
         }
+        retryRequested.also { retryRequested = false }
     }
 
     private fun handleInbound(ctx: Context, msg: JSONObject) {
@@ -298,12 +393,13 @@ object MacSession {
             "hello" -> {
                 macName = msg.optString("name", "Mac").take(64).ifEmpty { "Mac" }
                 macHasAdb = msg.optBoolean("adb", false)
-                main.post { statusListener?.invoke(status) }
-                onStatusChanged?.invoke(status)
-                onMacInfo?.invoke()
+                macKnowsIdle = msg.optBoolean("idle", false)
+                if (macKnowsIdle && idle) sendIdle()
+                Power.stayAwake(macHasAdb && !macKnowsIdle)
             }
             "status" -> {
                 macHasAdb = msg.optBoolean("adb", macHasAdb)
+                Power.stayAwake(macHasAdb && !macKnowsIdle)
                 onMacInfo?.invoke()
             }
             "clip" -> PhoneClipboard.onRemote(ctx, msg)

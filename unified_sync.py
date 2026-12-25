@@ -6,6 +6,8 @@ remote. The wire protocol lives in airshare_proto.py (see PROTOCOL.md).
 """
 
 import base64
+import contextlib
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -40,9 +42,13 @@ from AppKit import (
     NSMutableAttributedString, NSForegroundColorAttributeName,
     NSFontAttributeName, NSPasteboardTypePNG, NSEvent, NSOpenPanel,
     NSModalPanelRunLoopMode, NSWorkspaceDidWakeNotification,
+    NSWorkspaceWillSleepNotification, NSWorkspaceScreensDidWakeNotification,
     NSApplicationActivationPolicyAccessory,
 )
-from Foundation import NSObject, NSURL, NSNetService, NSNetServiceBrowser, NSTimer, NSRunLoop, NSData
+from Foundation import (
+    NSObject, NSURL, NSNetService, NSNetServiceBrowser, NSTimer, NSRunLoop, NSData,
+    NSProcessInfo, NSUserDefaults, NSActivityUserInitiated,
+)
 import objc
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
@@ -57,7 +63,7 @@ for p in ["/opt/homebrew/bin", "/usr/local/bin"]:
         os.environ["PATH"] = f"{p}:{os.environ.get('PATH', '')}"
 
 # ── Configuration ───────────────────────────────────────────────────────────
-APP_VERSION = "2.12.0"
+APP_VERSION = "2.13.0"
 DROP_ZONE_MAC = os.path.expanduser("~/NothingDrop")
 PICTURES_DROP = os.path.expanduser("~/Pictures/NothingDrop")
 DOCUMENTS_DROP = os.path.expanduser("~/Documents/NothingDrop")
@@ -88,15 +94,19 @@ lan_port = LAN_PORT  # the port actually listening
 # `adb reverse tcp:ADB_REVERSE_PORT tcp:<lan_port>` lets the phone reach the same
 # server through 127.0.0.1 when Wi-Fi blocks device-to-device traffic.
 ADB_REVERSE_PORT = 53319
-HEARTBEAT_INTERVAL = 15.0   # seconds between pings on an idle session
-SESSION_TIMEOUT = 45.0      # drop a session with no traffic for this long
+HEARTBEAT_INTERVAL = 15.0   # ping a session that has been quiet for this long…
+# …or this long while the phone's screen is off: every ping wakes the phone.
+IDLE_HEARTBEAT_INTERVAL = 180.0
+PONG_TIMEOUT = 30.0         # drop a session that doesn't answer in this time
 # ADB fallback reconnect: give up on the cached address after this many tries
 # (the wireless-debugging port rotates, so a stale address never recovers). Once
 # exhausted we wait for Bonjour to re-discover the phone and trigger a fresh connect.
 MAX_ADB_RECONNECT_ATTEMPTS = 5
 MAX_CONNECTIONS = 24        # concurrent inbound sockets (bounds thread count)
 PENDING_CLIP_MAX_AGE = 300.0  # an undelivered copy older than this isn't resent
-ADB_STREAM_STALL_TIMEOUT = 30.0  # TICK arrives every ~5s; silence means a dead link
+ADB_STREAM_STALL_TIMEOUT = 30.0  # TICK arrives every ~10s; silence means a dead link…
+ADB_STREAM_IDLE_TIMEOUT = 180.0  # …unless the phone is asleep, then ask it this often
+ADB_STREAM_PING_TIMEOUT = 20.0   # how long ShellBridge has to answer
 
 AIRSHARE_PACKAGE = "com.nothing.airshare"
 AIRSHARE_RECEIVER = "com.nothing.airshare/.ClipboardReceiver"
@@ -262,6 +272,20 @@ def notify_rate_limited(key, interval, title, message):
         return
     _notify_once_times[key] = now
     send_mac_notification(title, message)
+
+
+@contextlib.contextmanager
+def keep_mac_awake(reason):
+    """No idle sleep (and no App Nap) while a transfer runs: the Mac used to doze
+    off in the middle of a long one and break it."""
+    info = NSProcessInfo.processInfo()
+    with objc.autorelease_pool():
+        token = info.beginActivityWithOptions_reason_(NSActivityUserInitiated, reason)
+    try:
+        yield
+    finally:
+        with objc.autorelease_pool():
+            info.endActivity_(token)
 
 
 # ── Remote input (trackpad, keys) ───────────────────────────────────────────
@@ -445,11 +469,12 @@ def _post_aux_key(key_code):
     """System-defined (NX_SYSDEFINED = 14, subtype 8) media key down + up. The
     old code set the event type to 8 (NX_MOUSEENTERED), so the Mac ignored every
     play/pause/next/volume press from the phone."""
-    for down in (True, False):
-        state = 0xa if down else 0xb
-        ev = NSEvent.otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2_(
-            14, (0, 0), state << 8, 0, 0, None, 8, (key_code << 16) | (state << 8), -1)
-        _post(ev.CGEvent())
+    with objc.autorelease_pool():  # called from session threads, which have none
+        for down in (True, False):
+            state = 0xa if down else 0xb
+            ev = NSEvent.otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2_(
+                14, (0, 0), state << 8, 0, 0, None, 8, (key_code << 16) | (state << 8), -1)
+            _post(ev.CGEvent())
 
 
 def simulate_key_combo(keycode, flags):
@@ -504,6 +529,12 @@ def adb_available():
     if not (ADB_BIN and os.access(ADB_BIN, os.X_OK)):
         ADB_BIN = find_adb()
     return ADB_BIN is not None
+
+
+# Set once our adb server is up (or there is no adb to start), so nothing uses
+# adb while it restarts.
+adb_server_ready = threading.Event()
+adb_installed = threading.Event()  # wakes the monitor right after a download
 
 
 def restart_adb_server():
@@ -580,6 +611,7 @@ def download_adb():
         adb_available()
         print(f"[ADB] Installed {version.stdout.splitlines()[1] if len(version.stdout.splitlines()) > 1 else 'adb'} to {ADB_HOME}")
         restart_adb_server()
+        adb_installed.set()
         return True, "ADB is ready."
     except Exception as e:
         print(f"[ADB] Download failed: {e}")
@@ -620,15 +652,69 @@ def adb(*args, timeout=15, text=True, device=True, input=None):
         return subprocess.CompletedProcess(cmd, 127, empty, str(e) if text else str(e).encode())
 
 
+def _ready_serials(listing):
+    """Serials in the ready ('device') state from adb's device list."""
+    rows = (line.split() for line in listing.splitlines())
+    return [row[0] for row in rows if len(row) >= 2 and row[1] == "device"]
+
+
+def _adb_server_request(service):
+    """Ask the running adb server something over its local socket, which costs
+    nothing compared to starting an adb process. Raises OSError if it isn't up."""
+    try:
+        port = int(os.environ.get("ANDROID_ADB_SERVER_PORT", ""))
+    except ValueError:
+        port = 5037
+    sock = socket.create_connection(("127.0.0.1", port), timeout=2)
+    try:
+        sock.sendall(f"{len(service):04x}{service}".encode("ascii"))
+        if proto.recv_exact(sock, 4) != b"OKAY":
+            raise ConnectionError(f"adb server refused {service}")
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+def _read_adb_block(sock, deadline):
+    try:
+        size = int(proto.recv_exact(sock, 4, deadline), 16)
+    except ValueError as e:
+        raise ConnectionError("unexpected reply from the adb server") from e
+    return proto.recv_exact(sock, size, deadline).decode("utf-8", "replace")
+
+
 def list_adb_devices():
     """Serials of devices in the ready ('device') state."""
-    res = adb("devices", device=False, timeout=10)
-    serials = []
-    for line in res.stdout.splitlines()[1:]:
-        parts = line.split()
-        if len(parts) >= 2 and parts[1] == "device":
-            serials.append(parts[0])
-    return serials
+    if not adb_available():
+        return []
+    try:
+        with _adb_server_request("host:devices") as sock:
+            return _ready_serials(_read_adb_block(sock, time.monotonic() + 5))
+    except OSError:
+        # Not running: the command starts it.
+        return _ready_serials(adb("devices", device=False, timeout=10).stdout)
+
+
+def wait_for_adb_device(timeout):
+    """Wait until adb has a ready device, at most `timeout` seconds. The adb server
+    reports every change by itself, so a phone is noticed the moment it connects
+    (it used to take a new `adb devices` process every 10-15 seconds)."""
+    deadline = time.monotonic() + timeout
+    if not adb_available():
+        if adb_installed.wait(timeout):
+            adb_installed.clear()
+        return False
+    try:
+        with _adb_server_request("host:track-devices") as sock:
+            while True:
+                if _ready_serials(_read_adb_block(sock, deadline)):
+                    return True
+    except socket.timeout:
+        return False
+    except OSError:
+        time.sleep(max(0.0, min(deadline - time.monotonic(), 15)))  # the server is down
+        return False
 
 
 def pick_adb_device(serials):
@@ -902,7 +988,7 @@ class PeerSession:
 
     send() never blocks: messages go through a per-session writer thread, so a
     stalled phone can't freeze the clipboard watcher, the heartbeat or the
-    reader of another session."""
+    reader of another session. heartbeat_loop decides when the link is dead."""
 
     def __init__(self, channel, hello, addr):
         self.channel = channel
@@ -916,7 +1002,9 @@ class PeerSession:
         # Through the ADB reverse tunnel the peer is 127.0.0.1, which is no use
         # for opening a file transfer back to the phone.
         self.via_adb = addr[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+        self.idle = False  # the phone's screen is off (it tells us)
         self.last_rx = time.monotonic()
+        self.pinged_at = None  # when we asked for a sign of life still to come
         self.alive = True
         self._queue = queue.Queue(maxsize=512)
         threading.Thread(target=self._write_loop, daemon=True, name="session-writer").start()
@@ -931,6 +1019,18 @@ class PeerSession:
             print(f"[Session] {self.name} isn't reading; dropping the session")
             self.close()
             return False
+
+    def heard(self):
+        self.last_rx = time.monotonic()
+        self.pinged_at = None
+
+    def probe(self):
+        """Ask for a sign of life: heartbeat_loop drops the session if none comes
+        within PONG_TIMEOUT."""
+        if self.pinged_at is None:
+            self.pinged_at = time.monotonic()  # before sending: the pong clears it
+            self.send({"type": "ping"})
+            _heartbeat_wake.set()
 
     def _write_loop(self):
         while self.alive:
@@ -969,9 +1069,21 @@ def register_session(session):
     print(f"[Session] {session.name} connected ({link}, app {session.app_version or '?'})")
     if app_delegate:
         app_delegate.device_model = session.name
-    session.send({"type": "hello", "name": MAC_NAME, "app": APP_VERSION, "adb": session_has_adb(session)})
+    session.send({"type": "hello", "name": MAC_NAME, "app": APP_VERSION, "adb": session_has_adb(session),
+                  "idle": True})
+    _heartbeat_wake.set()
+    remember_phone(session)
     refresh_connection_state()
     on_link_up()
+
+
+def remember_phone(session):
+    """Where to find the phone while it isn't connected (see knock_phone)."""
+    if session.via_adb:
+        return
+    phone = {"name": session.name, "ip": session.addr[0], "port": session.file_port}
+    if load_config().get("last_phone") != phone:
+        update_config(last_phone=phone)
 
 
 def unregister_session(session):
@@ -996,6 +1108,12 @@ def has_live_session():
 
 def phone_link_up():
     return adb_link_up or has_live_session()
+
+
+def phone_is_idle():
+    """The phone said its screen is off."""
+    sessions = live_sessions()
+    return bool(sessions) and all(s.idle for s in sessions)
 
 
 def adb_targets_session_phone():
@@ -1030,6 +1148,8 @@ def push_to_phones(msg, clip=False):
             continue
         if s.send(msg):
             delivered = True
+            if s.idle:
+                s.probe()  # the phone wakes for this message anyway: is it still there?
     return delivered
 
 
@@ -1056,18 +1176,89 @@ def _on_link_up_worker():
     outbox.kick()
 
 
+_heartbeat_wake = threading.Event()  # a session appeared, was probed, or changed pace
+
+
+def check_session(session, now):
+    """Ping a session that has been quiet, or drop it if the last ping went
+    unanswered. Returns the seconds until it needs another look (None: gone)."""
+    if session.pinged_at is not None:
+        left = session.pinged_at + PONG_TIMEOUT - now
+        if left > 0:
+            return left
+        print(f"[Session] {session.name} timed out (no answer)")
+        session.close()
+        return None
+    left = session.last_rx + (IDLE_HEARTBEAT_INTERVAL if session.idle else HEARTBEAT_INTERVAL) - now
+    if left > 0:
+        return left
+    session.probe()
+    return PONG_TIMEOUT
+
+
 def heartbeat_loop():
-    """Ping idle sessions and reap dead ones so a silently-dropped socket is
-    detected within ~SESSION_TIMEOUT instead of on next user action."""
+    """Find silently dropped links. Sleeps until a session is due, and doesn't
+    run at all while no phone is connected."""
     while True:
-        time.sleep(HEARTBEAT_INTERVAL)
+        _heartbeat_wake.clear()
         now = time.monotonic()
-        for s in live_sessions():
-            if now - s.last_rx > SESSION_TIMEOUT:
-                print(f"[Session] {s.name} timed out (no traffic)")
-                s.close()
-            else:
-                s.send({"type": "ping"})
+        waits = [w for w in (check_session(s, now) for s in live_sessions()) if w is not None]
+        _heartbeat_wake.wait(min(waits) if waits else None)
+
+
+# ── Sleep, wake and knocking ────────────────────────────────────────────────
+# Until this time (awake seconds) new sessions are refused: the phone would
+# reconnect in the moment between our goodbye and the Mac actually sleeping, and
+# then hold a dead link.
+_going_to_sleep_until = 0.0
+_knock_lock = threading.Lock()
+_last_knock = float("-inf")
+
+
+def mac_will_sleep():
+    global _going_to_sleep_until
+    print("[Power] Mac is going to sleep; closing sessions")
+    _going_to_sleep_until = time.monotonic() + 20
+    for s in live_sessions():
+        s.close()
+
+
+def mac_did_wake():
+    global _going_to_sleep_until
+    print("[Power] Mac woke up; checking links")
+    _going_to_sleep_until = 0.0
+    for s in live_sessions():
+        s.probe()
+    if adb_bridge:
+        adb_bridge.ping()
+    # Wi-Fi takes a few seconds to come back, so keep trying for a while.
+    knock_phone_soon(delays=(1, 4, 10), min_interval=0)
+
+
+def knock_phone(delays=(0,)):
+    """Get a phone that isn't connected to reconnect now. With its screen off it
+    retries only every few minutes, but an incoming connection wakes it (see
+    "Knocking" in PROTOCOL.md). Waits delays[i] seconds before each try."""
+    for delay in delays:
+        time.sleep(delay)
+        if has_live_session():
+            return
+        for _, ip, port in phone_lan_targets():
+            try:
+                socket.create_connection((ip, port), timeout=3).close()
+            except OSError:
+                pass
+
+
+def knock_phone_soon(delays=(0,), min_interval=30):
+    """knock_phone in the background, at most once per min_interval seconds."""
+    global _last_knock
+    now = time.monotonic()
+    with _knock_lock:
+        if has_live_session() or now - _last_knock < min_interval:
+            return
+        _last_knock = now
+    threading.Thread(target=knock_phone, args=(delays,), daemon=True).start()
 
 
 # ── TCP server: authentication, sessions, incoming files ────────────────────
@@ -1153,6 +1344,7 @@ def mac_tcp_server_loop():
         bonjour_manager.performSelectorOnMainThread_withObject_waitUntilDone_("publishOnPort:", lan_port, False)
     if ADB_SERIAL:  # a tunnel set up before the bind points at the old port
         adb("reverse", f"tcp:{ADB_REVERSE_PORT}", f"tcp:{lan_port}")
+    knock_phone_soon(delays=(2, 6))
 
     while True:
         try:
@@ -1210,6 +1402,8 @@ def handle_mac_incoming_connection(conn, addr):
             return
         auth_throttle.success(ip)
         if purpose == proto.PURPOSE_SESSION:
+            if time.monotonic() < _going_to_sleep_until:
+                return
             run_session(channel, addr)
         else:
             receive_file_from_peer(channel, ip)
@@ -1222,7 +1416,7 @@ def handle_mac_incoming_connection(conn, addr):
 
 
 def run_session(channel, addr):
-    channel.sock.settimeout(SESSION_TIMEOUT)
+    channel.sock.settimeout(PONG_TIMEOUT)
     for _ in range(64):  # tolerate a stray trackpad frame racing ahead of hello
         ftype, body = channel.recv()
         if ftype == proto.FRAME_JSON:
@@ -1232,12 +1426,14 @@ def run_session(channel, addr):
     hello = proto.parse_json(body)
     if hello.get("type") != "hello":
         raise proto.ProtocolError("session didn't start with hello")
+    # heartbeat_loop notices dead links; this is only a backstop.
+    channel.sock.settimeout(2 * IDLE_HEARTBEAT_INTERVAL)
     session = PeerSession(channel, hello, addr)
     register_session(session)
     try:
         while session.alive:
             ftype, body = channel.recv()
-            session.last_rx = time.monotonic()
+            session.heard()
             if ftype == proto.FRAME_MOVE and len(body) >= 8:
                 move_mouse(*struct.unpack("!ff", body[:8]))
             elif ftype == proto.FRAME_SCROLL and len(body) >= 8:
@@ -1261,7 +1457,10 @@ def handle_session_message(session, msg):
     if mtype == "ping":
         session.send({"type": "pong"})
     elif mtype == "pong":
-        pass  # liveness already refreshed via last_rx
+        pass  # any message counts as a sign of life (session.heard)
+    elif mtype == "idle":
+        session.idle = bool(msg.get("on"))
+        _heartbeat_wake.set()
     elif mtype == "clip":
         clipsync.receive_from_phone(msg, via="Wi-Fi" if not session.via_adb else "ADB tunnel", session=session)
     elif mtype == "clip_ack":
@@ -1425,6 +1624,7 @@ def format_size(size):
         size /= 1024.0
 
 
+@keep_mac_awake("Receiving a file from the phone")
 def receive_file_from_peer(channel, ip):
     channel.sock.settimeout(30)
     offer = channel.recv_json()
@@ -1469,6 +1669,7 @@ def receive_file_from_peer(channel, ip):
 
 
 # ── Outgoing transfers (Mac → phone) ────────────────────────────────────────
+@keep_mac_awake("Sending a file to the phone")
 def lan_send_file(local_path, host, port, label):
     """One authenticated transfer. Returns TransferResult; raises on network,
     PIN or protocol errors so the caller can try the next route."""
@@ -1484,7 +1685,8 @@ def lan_send_file(local_path, host, port, label):
 
 def phone_lan_targets():
     """Where the phone's file server can be reached: its live session's address
-    first (authenticated, so it's really our phone), then Bonjour."""
+    first (authenticated, so it's really our phone), then Bonjour, then where it
+    was last connected from."""
     targets, seen = [], set()
     for s in live_sessions():
         if not s.via_adb and (s.addr[0], s.file_port) not in seen:
@@ -1495,9 +1697,14 @@ def phone_lan_targets():
         if ip and (ip, port) not in seen:
             seen.add((ip, port))
             targets.append((name, ip, port))
+    last = load_config().get("last_phone")
+    if isinstance(last, dict) and last.get("ip") and isinstance(last.get("port"), int):
+        if (last["ip"], last["port"]) not in seen:
+            targets.append((clean_label(last.get("name"), 40) or "Your phone", last["ip"], last["port"]))
     return targets
 
 
+@keep_mac_awake("Sending a file to the phone")
 def push_file_over_adb(local_path):
     """Silent push into the phone's Download/NothingDrop. Pushed under a hidden
     temp name, size-checked, then renamed to a free name (it used to overwrite
@@ -1722,6 +1929,20 @@ class MacDropHandler(_WatchedFolder):
             send_file_to_phone(path)
 
 
+_libc = ctypes.CDLL(None, use_errno=True)
+_libc.getxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t,
+                           ctypes.c_uint32, ctypes.c_int]
+_libc.getxattr.restype = ctypes.c_ssize_t
+
+
+def read_xattr(path, name, limit=1024):
+    """An extended attribute as text, or None. (Every new download is checked, so
+    this doesn't start an `xattr` process each time.)"""
+    buf = ctypes.create_string_buffer(limit)
+    size = _libc.getxattr(os.fsencode(path), name.encode("ascii"), buf, limit, 0, 0)
+    return buf.raw[:size].decode("utf-8", "replace") if size >= 0 else None
+
+
 class DownloadsAirDropHandler(_WatchedFolder):
     def handle(self, path):
         time.sleep(0.5)  # give macOS a moment to write the quarantine attribute
@@ -1736,15 +1957,10 @@ class DownloadsAirDropHandler(_WatchedFolder):
 
     @staticmethod
     def is_airdrop_file(filepath):
-        try:
-            # The quarantine agent for AirDropped files is "sharingd" on current
-            # macOS (older releases wrote "AirDrop").
-            res = subprocess.run(["xattr", "-p", "com.apple.quarantine", filepath],
-                                 capture_output=True, encoding="utf-8", errors="replace", timeout=3)
-            fields = res.stdout.strip().split(";")
-            return res.returncode == 0 and len(fields) >= 3 and fields[2] in ("sharingd", "AirDrop")
-        except (OSError, subprocess.TimeoutExpired):
-            return False
+        # The quarantine agent for AirDropped files is "sharingd" on current
+        # macOS (older releases wrote "AirDrop").
+        fields = (read_xattr(filepath, "com.apple.quarantine") or "").split(";")
+        return len(fields) >= 3 and fields[2] in ("sharingd", "AirDrop")
 
 
 # ── Phone → Mac over ADB (the phone's ToMac queue) ──────────────────────────
@@ -1775,6 +1991,7 @@ def _pull_worker(remote_name, attempt):
         threading.Timer(10.0 * (attempt + 1), schedule_pull, args=(remote_name, attempt + 1)).start()
 
 
+@keep_mac_awake("Receiving a file from the phone")
 def pull_file_from_android(remote_name):
     """True when stored (and removed from the phone), False if the file is gone,
     None on a transient failure (retried). The phone's copy is only deleted
@@ -1991,6 +2208,8 @@ class ClipSync:
         sent = via_bridge or via_session or via_broadcast
         if sent:
             print(f"[Sync] Clipboard sent to phone ({len(text)} chars)")
+        else:
+            knock_phone_soon()  # it's delivered as soon as the phone is back
         return sent
 
     def _bridge_watchdog(self, digest):
@@ -2133,6 +2352,14 @@ def _push_payload_file(data, ext, action):
         remove_quietly(local)
 
 
+def clipboard_poll_interval():
+    """macOS has no clipboard notification, so it has to be polled. Copies come
+    from someone using the Mac: poll less while nobody has touched it."""
+    untouched = Quartz.CGEventSourceSecondsSinceLastEventType(
+        Quartz.kCGEventSourceStateCombinedSessionState, 0xFFFFFFFF)  # kCGAnyInputEventType
+    return 0.25 if untouched < 30 else 1.0 if untouched < 600 else 3.0
+
+
 def mac_clipboard_watcher():
     # changeCount is polled here; we only hop to the main thread to read the
     # contents when it actually changed.
@@ -2155,7 +2382,7 @@ def mac_clipboard_watcher():
         except Exception as e:
             print(f"[Watcher] Error: {e}")
             time.sleep(1)
-        time.sleep(0.25)
+        time.sleep(clipboard_poll_interval())
 
 
 # SQLite Clipboard History helper
@@ -2236,15 +2463,22 @@ class FocusState:
 focus = FocusState()
 
 
+# Control Center records its visible menu-bar items under these names (newer
+# macOS versions use "VisibleCC").
+FOCUS_KEYS = ("NSStatusItem Visible FocusModes", "NSStatusItem VisibleCC FocusModes")
+_control_center = NSUserDefaults.alloc().initWithSuiteName_("com.apple.controlcenter")
+_focus_changed = threading.Event()
+
+
+class FocusObserver(NSObject):
+    def observeValueForKeyPath_ofObject_change_context_(self, key_path, obj, change, context):
+        _focus_changed.set()
+
+
 def get_macos_focus_state():
-    """True/False, or None if it couldn't be read. The Focus menu-bar item is
-    visible exactly while a Focus is on (unless pinned to always show)."""
-    try:
-        res = subprocess.run(["defaults", "read", "com.apple.controlcenter", "NSStatusItem Visible FocusModes"],
-                             capture_output=True, encoding="utf-8", errors="replace", timeout=5)
-        return res.stdout.strip() == "1"
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    """The Focus menu-bar item is visible exactly while a Focus is on (unless
+    pinned to always show)."""
+    return any(_control_center.boolForKey_(key) for key in FOCUS_KEYS)
 
 
 def push_focus_to_phone(on):
@@ -2273,20 +2507,26 @@ def phone_dnd_changed(on):
 
 def status_polling_loop():
     """Mac Focus → phone DND, on changes only. (It used to push the current state
-    on every start, switching the phone's DND off whenever the app launched.)"""
+    on every start, switching the phone's DND off whenever the app launched.)
+
+    macOS tells us when the setting changes; the slow check is only a backstop."""
+    observer = FocusObserver.alloc().init()
+    for key in FOCUS_KEYS:
+        _control_center.addObserver_forKeyPath_options_context_(observer, key, 0, None)
     while True:
-        state = get_macos_focus_state()
-        if state is not None:
-            if focus.mac is None:
-                focus.mac = state
-            elif state != focus.mac:
-                focus.mac = state
-                if phone_link_up():
-                    try:
-                        push_focus_to_phone(state)
-                    except Exception as e:
-                        print(f"[Focus] Error syncing DND to the phone: {e}")
-        time.sleep(5)
+        _focus_changed.clear()
+        with objc.autorelease_pool():
+            state = get_macos_focus_state()
+        if focus.mac is None:
+            focus.mac = state
+        elif state != focus.mac:
+            focus.mac = state
+            if phone_link_up():
+                try:
+                    push_focus_to_phone(state)
+                except Exception as e:
+                    print(f"[Focus] Error syncing DND to the phone: {e}")
+        _focus_changed.wait(120)
 
 
 # ── ADB connection & event stream ───────────────────────────────────────────
@@ -2303,6 +2543,7 @@ def run_adb_connect(address):
 def run_adb_connect_safe(address):
     """Thread-safe ADB connect: Bonjour discovery and the monitor loop can both try."""
     global adb_connecting
+    adb_server_ready.wait(40)  # at launch the monitor restarts the adb server first
     with adb_connect_lock:
         if adb_connecting:
             print(f"[ADB] Skipping duplicate connect attempt to {address} (already connecting)")
@@ -2391,15 +2632,25 @@ class AdbBridge:
         self.proc = proc
         self.kind = kind
         self.ready = kind == "script"
+        self.can_ping = False  # answers PING (v2.13+), so silence is fine
+        self.last_seen = time.monotonic()
+        self.pinged_at = None
+        self.ended = threading.Event()
+        self.poke = threading.Event()  # watch_adb_stream has something new to consider
         self.lock = threading.Lock()
 
-    def set_clip(self, text, clip_id, age_ms=None):
-        """Queue a clipboard update for ShellBridge, which answers ACK:<id> (or
-        SETERR:<id>). With an age it keeps a newer clip already on the phone."""
-        if self.kind != "helper" or not self.ready or self.proc.poll() is not None:
-            return False
-        age = int(age_ms) if age_ms is not None else -1
-        line = f"SET:{age}:{clip_id}:" + base64.b64encode(text.encode("utf-8", "replace")).decode("ascii") + "\n"
+    def heard(self):
+        self.last_seen = time.monotonic()
+        self.pinged_at = None
+
+    def ping(self):
+        """Ask for a sign of life; watch_adb_stream restarts the stream if none comes."""
+        if self.can_ping and self.pinged_at is None:
+            self.pinged_at = time.monotonic()  # before writing: the answer clears it
+            self._write("PING\n")
+            self.poke.set()
+
+    def _write(self, line):
         try:
             with self.lock:
                 self.proc.stdin.write(line)
@@ -2408,7 +2659,18 @@ class AdbBridge:
         except (OSError, ValueError):
             return False
 
+    def set_clip(self, text, clip_id, age_ms=None):
+        """Queue a clipboard update for ShellBridge, which answers ACK:<id> (or
+        SETERR:<id>). With an age it keeps a newer clip already on the phone."""
+        if self.kind != "helper" or not self.ready or self.proc.poll() is not None:
+            return False
+        age = int(age_ms) if age_ms is not None else -1
+        line = f"SET:{age}:{clip_id}:" + base64.b64encode(text.encode("utf-8", "replace")).decode("ascii") + "\n"
+        return self._write(line)
+
     def stop(self):
+        self.ended.set()
+        self.poke.set()
         try:
             self.proc.kill()
         except OSError:
@@ -2417,7 +2679,9 @@ class AdbBridge:
 
 def start_adb_stream(serial, apk_path):
     if apk_path:
-        command = f"export CLASSPATH={shlex.quote(apk_path)}; exec app_process /system/bin {SHELL_BRIDGE_CLASS}"
+        # "quiet" (v2.13+, ignored by older apps): no TICKs, which would keep
+        # waking the phone's Wi-Fi. watch_adb_stream asks when it needs to know.
+        command = f"export CLASSPATH={shlex.quote(apk_path)}; exec app_process /system/bin {SHELL_BRIDGE_CLASS} quiet"
         kind = "helper"
     else:
         encoded = base64.b64encode(LEGACY_SHELL_SCRIPT.encode("utf-8")).decode("ascii")
@@ -2427,6 +2691,29 @@ def start_adb_stream(serial, apk_path):
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             encoding="utf-8", errors="replace", bufsize=1)
     return AdbBridge(proc, kind)
+
+
+def watch_adb_stream(bridge):
+    """Restart a stream whose link has died. A bridge that answers PING is asked
+    first, and only rarely while the phone is asleep; older ones send a TICK
+    every few seconds, so for them silence alone means the link is dead."""
+    while not bridge.ended.is_set():
+        bridge.poke.clear()
+        if not bridge.ready:
+            due = bridge.last_seen + 15
+        elif bridge.pinged_at is not None:
+            due = bridge.pinged_at + ADB_STREAM_PING_TIMEOUT
+        else:
+            idle = bridge.can_ping and phone_is_idle()
+            due = bridge.last_seen + (ADB_STREAM_IDLE_TIMEOUT if idle else ADB_STREAM_STALL_TIMEOUT)
+        left = due - time.monotonic()
+        if left > 0:
+            bridge.poke.wait(left)
+        elif bridge.ready and bridge.can_ping and bridge.pinged_at is None:
+            bridge.ping()
+        else:
+            print("[ADB Stream] No answer from the phone; restarting the stream")
+            bridge.stop()
 
 
 def handle_adb_line(bridge, line):
@@ -2471,6 +2758,9 @@ def android_event_monitor():
     global ADB_SERIAL, ADB_DEVICE_ID, adb_link_up, adb_bridge, adb_phone_clip_sync
     reconnect_attempts = 0
     helper_failed = set()  # APK paths whose ShellBridge didn't start
+    if adb_available():
+        restart_adb_server()
+    adb_server_ready.set()
     while True:
         bridge = None
         try:
@@ -2484,7 +2774,7 @@ def android_event_monitor():
                 # ADB reconnects (this was the source of the log spam).
                 if has_live_session():
                     reconnect_attempts = 0
-                    time.sleep(10)
+                    wait_for_adb_device(60)
                     continue
                 # Retry the saved address with capped backoff, then give up (the
                 # wireless-debugging port rotates; Bonjour triggers a fresh connect).
@@ -2495,9 +2785,9 @@ def android_event_monitor():
                     print(f"[ADB] Auto-reconnect {reconnect_attempts}/{MAX_ADB_RECONNECT_ATTEMPTS} "
                           f"to {config['last_address']} (next retry in {backoff}s)")
                     run_adb_connect_safe(config["last_address"])
-                    time.sleep(backoff)
+                    wait_for_adb_device(backoff)
                     continue
-                time.sleep(15)
+                wait_for_adb_device(60)
                 continue
 
             if serial != ADB_SERIAL:
@@ -2526,43 +2816,32 @@ def android_event_monitor():
             if bridge.kind == "script":
                 on_link_up()
 
-            started = time.monotonic()
-            last_seen = [started]
-
-            def stall_watchdog(b=bridge):
-                while b.proc.poll() is None:
-                    time.sleep(5)
-                    silent = time.monotonic() - last_seen[0]
-                    if silent > ADB_STREAM_STALL_TIMEOUT or (not b.ready and silent > 15):
-                        print("[ADB Stream] No heartbeat from phone; restarting stream")
-                        b.stop()
-                        return
-
-            threading.Thread(target=stall_watchdog, daemon=True).start()
+            threading.Thread(target=watch_adb_stream, args=(bridge,), daemon=True).start()
 
             if not apk_path:
                 def install_watchdog(b=bridge):
                     # Installed while ADB is up: restart the stream so pairing and
                     # ShellBridge kick in without waiting for a reconnect.
-                    while b.proc.poll() is None:
-                        time.sleep(20)
-                        if b.proc.poll() is None and airshare_apk_path():
+                    while not b.ended.wait(60):
+                        if airshare_apk_path():
                             print("[ADB] Nothing AirShare was installed; restarting the bridge")
                             b.stop()
-                            return
 
                 threading.Thread(target=install_watchdog, daemon=True).start()
 
             for raw in iter(bridge.proc.stdout.readline, ""):
-                last_seen[0] = time.monotonic()
+                bridge.heard()
                 line = raw.strip()
-                if not line or line == "TICK":
+                if not line or line in ("TICK", "PONG"):
                     continue
                 if line == "READY":
                     if not bridge.ready:
                         bridge.ready = True
                         print("[ADB] ShellBridge running (background clipboard sync enabled)")
                         on_link_up()
+                    continue
+                if line == "CAPS:PING":
+                    bridge.can_ping = True
                     continue
                 handle_adb_line(bridge, line)
 
@@ -2588,6 +2867,14 @@ def android_event_monitor():
 # ── Actions ─────────────────────────────────────────────────────────────────
 def trigger_phone_ring():
     print("[Find My Phone] Triggering phone alarm...")
+    if not phone_link_up():
+        knock_phone(delays=(0, 2))
+        deadline = time.monotonic() + 10
+        while not phone_link_up() and time.monotonic() < deadline:
+            time.sleep(0.25)
+        if not phone_link_up():
+            send_mac_notification("Nothing AirShare", "Couldn't reach your phone. Is it on the same Wi-Fi?")
+            return
     if push_to_phones({"type": "find_phone"}):
         print("[Find My Phone] Sent over the session.")
         return
@@ -3095,11 +3382,9 @@ class NothingPopoverViewController(NSViewController):
 
     @objc.python_method
     def action_find_phone(self):
-        if phone_link_up():
-            send_mac_notification("Nothing Phone", "Triggering alarm on your Nothing Phone...")
-            threading.Thread(target=trigger_phone_ring, daemon=True).start()
-        else:
-            send_mac_notification("Nothing AirShare", "Phone not connected. Cannot find phone.")
+        send_mac_notification("Nothing Phone", "Ringing your phone…" if phone_link_up()
+                              else "Phone not connected — trying to reach it…")
+        threading.Thread(target=trigger_phone_ring, daemon=True).start()
 
     @objc.python_method
     def action_commands(self):
@@ -3160,15 +3445,20 @@ class ApplicationBootstrap(NSObject):
             self.observer.schedule(DownloadsAirDropHandler(downloads_dir), downloads_dir, recursive=False)
         self.observer.start()
 
-        NSWorkspace.sharedWorkspace().notificationCenter().addObserver_selector_name_object_(
-            self, "macDidWake:", NSWorkspaceDidWakeNotification, None)
+        center = NSWorkspace.sharedWorkspace().notificationCenter()
+        for selector, name in (("macWillSleep:", NSWorkspaceWillSleepNotification),
+                               ("macDidWake:", NSWorkspaceDidWakeNotification),
+                               ("screensDidWake:", NSWorkspaceScreensDidWakeNotification)):
+            center.addObserver_selector_name_object_(self, selector, name, None)
+
+    def macWillSleep_(self, notification):
+        mac_will_sleep()
 
     def macDidWake_(self, notification):
-        # Sockets may have died while asleep: probe now instead of waiting for
-        # the heartbeat timeout.
-        print("[Power] Mac woke up; checking links")
-        for s in live_sessions():
-            s.send({"type": "ping"})
+        mac_did_wake()
+
+    def screensDidWake_(self, notification):
+        knock_phone_soon()  # someone is back at the Mac; does nothing if connected
 
     def applicationWillTerminate_(self, notification):
         print("[Shutdown] Closing sessions and the ADB stream")
@@ -3482,8 +3772,7 @@ def main():
     get_pin()  # make sure a pairing PIN exists before the server starts
 
     if adb_available():
-        print(f"[ADB] Using {ADB_BIN}")
-        restart_adb_server()
+        print(f"[ADB] Using {ADB_BIN}")  # android_event_monitor starts its server
     else:
         print("[ADB] adb isn't installed; Wi-Fi only until it is (menu → Connect ADB)")
 

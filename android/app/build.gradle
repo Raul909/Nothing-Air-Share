@@ -11,15 +11,20 @@ android {
         applicationId "com.nothing.airshare"
         minSdk 26
         targetSdk 34
-        versionCode 7
-        versionName "2.12.0"
+        versionCode 8
+        versionName "2.13.0"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildTypes {
+        // What gets shipped. Not debuggable (Android runs debuggable apps without
+        // most of its optimisations) and shrunk. Signed with the same key as every
+        // earlier release, so it installs as an update.
         release {
-            minifyEnabled false
+            minifyEnabled true
+            shrinkResources true
+            signingConfig signingConfigs.debug
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }

@@ -46,7 +46,8 @@ def wait_for(predicate, timeout=5.0):
 @unittest.skipIf(u is None, "unified_sync dependencies not installed")
 class DaemonTestCase(unittest.TestCase):
     def setUp(self):
-        u.update_config(security_pin=PIN)
+        u.update_config(security_pin=PIN, last_phone=None)
+        u._going_to_sleep_until, u._last_knock = 0.0, float("-inf")
         self.clipboard_writes = []
         self.notifications = []
         self.adb_calls = []
@@ -518,6 +519,243 @@ class InputAndFocusTests(DaemonTestCase):
         u.push_focus_to_phone(False)
         cmds = [a[1] for a in self.adb_calls if a[0] == "shell"]
         self.assertEqual(cmds, ["cmd notification set_dnd priority", "cmd notification set_dnd off"])
+
+
+class PowerTests(DaemonTestCase):
+    """What keeps the phone asleep, and what still finds a dead link."""
+
+    def session(self, **hello):
+        phone = self.open_session(**hello)
+        return phone, u.live_sessions()[0]
+
+    def test_quiet_session_is_pinged_and_less_often_while_the_phone_sleeps(self):
+        phone, s = self.session()
+        self.assertTrue(phone.mac_hello["idle"])  # tells the phone it may report "idle"
+        self.assertGreater(u.check_session(s, s.last_rx + u.HEARTBEAT_INTERVAL - 1), 0)
+        self.assertIsNone(s.pinged_at)
+        phone.send_json({"type": "idle", "on": True})
+        self.assertTrue(wait_for(u.phone_is_idle))
+        u.check_session(s, s.last_rx + u.HEARTBEAT_INTERVAL + 1)
+        self.assertIsNone(s.pinged_at)  # asleep: left alone
+        u.check_session(s, s.last_rx + u.IDLE_HEARTBEAT_INTERVAL + 1)
+        self.next_message(phone, "ping")
+        phone.send_json({"type": "pong"})
+        self.assertTrue(wait_for(lambda: s.pinged_at is None))
+        phone.send_json({"type": "idle", "on": False})
+        self.assertTrue(wait_for(lambda: not s.idle))
+        u.check_session(s, s.last_rx + u.HEARTBEAT_INTERVAL + 1)
+        self.next_message(phone, "ping")
+
+    def test_unanswered_ping_drops_the_session(self):
+        _, s = self.session()
+        s.probe()
+        self.assertGreater(u.check_session(s, s.pinged_at + u.PONG_TIMEOUT - 1), 0)
+        self.assertTrue(s.alive)
+        self.assertIsNone(u.check_session(s, s.pinged_at + u.PONG_TIMEOUT + 1))
+        self.assertFalse(u.has_live_session())
+
+    def test_heartbeat_loop_drops_a_dead_link_by_itself(self):
+        saved = u.HEARTBEAT_INTERVAL, u.PONG_TIMEOUT
+        u.HEARTBEAT_INTERVAL, u.PONG_TIMEOUT = 0.2, 0.3
+        try:
+            threading.Thread(target=u.heartbeat_loop, daemon=True).start()
+            phone, _ = self.session()
+            self.next_message(phone, "ping")  # …and never answer
+            self.assertTrue(wait_for(lambda: not u.has_live_session()))
+        finally:
+            u.HEARTBEAT_INTERVAL, u.PONG_TIMEOUT = saved
+
+    def test_sending_to_a_sleeping_phone_checks_the_link(self):
+        phone, s = self.session()
+        phone.send_json({"type": "idle", "on": True})
+        self.assertTrue(wait_for(lambda: s.idle))
+        u.clipsync.on_local_change({"type": "text", "data": "are you there"})
+        self.next_message(phone, "clip")
+        self.next_message(phone, "ping")
+        self.assertIsNotNone(s.pinged_at)
+
+    def test_sleeping_mac_lets_go_of_the_phone(self):
+        saved, u.knock_phone_soon = u.knock_phone_soon, lambda *a, **k: None
+        try:
+            self.open_session()
+            u.mac_will_sleep()
+            self.assertFalse(u.has_live_session())
+            late = self.connect()  # the phone retries before the Mac is really asleep
+            late.send_json({"type": "hello", "id": "phone-1", "name": "Test Phone"})
+            with self.assertRaises((ConnectionError, OSError)):
+                late.recv_json()
+            self.assertFalse(u.has_live_session())
+            u.mac_did_wake()
+            self.open_session()
+        finally:
+            u.knock_phone_soon = saved
+
+    def test_knock_reaches_the_phone_where_it_was_last_seen(self):
+        phone_server = socket.socket()
+        phone_server.bind(("127.0.0.1", 0))
+        phone_server.listen(4)
+        phone_server.settimeout(5)
+        self.addCleanup(phone_server.close)
+        u.update_config(last_phone={"name": "Phone", "ip": "127.0.0.1", "port": phone_server.getsockname()[1]})
+        u.knock_phone_soon()
+        conn, _ = phone_server.accept()
+        self.assertEqual(conn.recv(1), b"")
+        conn.close()
+        u.knock_phone_soon()  # rate-limited
+        phone_server.settimeout(0.3)
+        with self.assertRaises(socket.timeout):
+            phone_server.accept()
+
+    def test_find_phone_waits_for_the_phone_to_reconnect(self):
+        rung = []
+
+        def reconnect():
+            ch = self.open_session()
+            self.next_message(ch, "find_phone")
+            rung.append(True)
+        saved, u.knock_phone = u.knock_phone, lambda delays=(0,): threading.Thread(target=reconnect).start()
+        try:
+            u.trigger_phone_ring()
+            self.assertTrue(wait_for(lambda: rung))
+        finally:
+            u.knock_phone = saved
+
+    def test_wifi_phone_address_is_remembered(self):
+        class Session:
+            name, addr, file_port, via_adb = "Phone", ("192.168.7.9", 5), 1234, False
+        u.remember_phone(Session)
+        self.assertEqual(u.load_config()["last_phone"], {"name": "Phone", "ip": "192.168.7.9", "port": 1234})
+        self.assertIn(("Phone", "192.168.7.9", 1234), u.phone_lan_targets())
+
+    def test_focus_is_read_under_both_names(self):
+        class Defaults:
+            def __init__(self, *on):
+                self.on = on
+
+            def boolForKey_(self, key):
+                return key in self.on
+        saved = u._control_center
+        try:
+            for key in u.FOCUS_KEYS:
+                u._control_center = Defaults(key)
+                self.assertTrue(u.get_macos_focus_state())
+            u._control_center = Defaults()
+            self.assertFalse(u.get_macos_focus_state())
+        finally:
+            u._control_center = saved
+
+    def test_airdropped_files_are_recognised(self):
+        path = os.path.join(_HOME, "airdrop.jpg")
+        open(path, "w").close()
+        is_airdrop = u.DownloadsAirDropHandler.is_airdrop_file
+        self.assertFalse(is_airdrop(path))
+        self.assertFalse(is_airdrop(path + ".missing"))
+        for agent, expected in (("sharingd", True), ("Safari", False)):
+            subprocess.run(["xattr", "-w", "com.apple.quarantine", f"0083;65000000;{agent};X", path], check=True)
+            self.assertEqual(is_airdrop(path), expected)
+
+
+class AdbStreamTests(DaemonTestCase):
+    class Bridge:
+        """An `adb shell` process whose far end answers PING, or doesn't."""
+        def __init__(self, answers):
+            self.bridge = u.AdbBridge(proc=self, kind="helper")
+            self.bridge.ready = self.bridge.can_ping = True
+            self.stdin, self.answers, self.pings, self.killed = self, answers, 0, False
+
+        def write(self, line):
+            self.pings += line == "PING\n"
+
+        def flush(self):
+            if self.answers:
+                threading.Timer(0.02, self.bridge.heard).start()
+
+        def kill(self):
+            self.killed = True
+
+    def watch(self, bridge):
+        saved = u.ADB_STREAM_STALL_TIMEOUT, u.ADB_STREAM_PING_TIMEOUT
+        u.ADB_STREAM_STALL_TIMEOUT, u.ADB_STREAM_PING_TIMEOUT = 0.1, 0.2
+        try:
+            t = threading.Thread(target=u.watch_adb_stream, args=(bridge.bridge,), daemon=True)
+            t.start()
+            t.join(1)
+            return not t.is_alive()
+        finally:
+            bridge.bridge.stop()
+            u.ADB_STREAM_STALL_TIMEOUT, u.ADB_STREAM_PING_TIMEOUT = saved
+
+    def test_silent_stream_that_answers_is_kept(self):
+        bridge = self.Bridge(answers=True)
+        self.assertFalse(self.watch(bridge))
+        self.assertGreater(bridge.pings, 1)
+
+    def test_silent_stream_that_does_not_answer_is_restarted(self):
+        bridge = self.Bridge(answers=False)
+        self.assertTrue(self.watch(bridge))
+        self.assertEqual((bridge.pings, bridge.killed), (1, True))
+
+    def test_older_bridge_is_restarted_without_a_ping(self):
+        bridge = self.Bridge(answers=True)
+        bridge.bridge.can_ping = False
+        self.assertTrue(self.watch(bridge))
+        self.assertEqual((bridge.pings, bridge.killed), (0, True))
+
+    def adb_server(self, *listings):
+        """A stand-in for the adb server's socket: answers with these device lists."""
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        self.addCleanup(server.close)
+        requests = []
+
+        def serve():
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            with conn:
+                requests.append(conn.recv(4 + int(conn.recv(4, socket.MSG_PEEK), 16))[4:].decode())
+                conn.sendall(b"OKAY")
+                for delay, text in listings:
+                    time.sleep(delay)
+                    conn.sendall(f"{len(text):04x}{text}".encode())
+                conn.recv(1)
+        threading.Thread(target=serve, daemon=True).start()
+        saved_env, saved_bin = os.environ.get("ANDROID_ADB_SERVER_PORT"), u.ADB_BIN
+        os.environ["ANDROID_ADB_SERVER_PORT"], u.ADB_BIN = str(server.getsockname()[1]), "/bin/echo"
+
+        def restore():
+            u.ADB_BIN = saved_bin
+            if saved_env is None:
+                del os.environ["ANDROID_ADB_SERVER_PORT"]
+            else:
+                os.environ["ANDROID_ADB_SERVER_PORT"] = saved_env
+        self.addCleanup(restore)
+        return requests
+
+    def test_device_list_comes_from_the_adb_server(self):
+        requests = self.adb_server((0, "abc\tdevice\n10.0.0.2:5555\toffline\nxyz\tunauthorized\n"))
+        self.assertEqual(u.list_adb_devices(), ["abc"])
+        self.assertEqual((requests, self.adb_calls), (["host:devices"], []))
+
+    def test_device_list_falls_back_to_the_adb_command(self):
+        self.adb_server()  # (for its clean-up)
+        os.environ["ANDROID_ADB_SERVER_PORT"] = "1"  # nothing listens there
+        self.adb_handler = lambda a, k: subprocess.CompletedProcess(a, 0, "List of devices attached\nabc\tdevice\n", "")
+        self.assertEqual(u.list_adb_devices(), ["abc"])
+
+    def test_new_device_is_noticed_at_once(self):
+        self.adb_server((0, ""), (0.2, "abc\toffline\n"), (0.2, "abc\tdevice\n"))
+        started = time.monotonic()
+        self.assertTrue(u.wait_for_adb_device(10))
+        self.assertLess(time.monotonic() - started, 2)
+
+    def test_waiting_for_a_device_ends_in_time(self):
+        self.adb_server((0, ""))
+        started = time.monotonic()
+        self.assertFalse(u.wait_for_adb_device(0.4))
+        self.assertLess(time.monotonic() - started, 2)
 
 
 class ConfigTests(DaemonTestCase):

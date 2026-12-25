@@ -13,7 +13,6 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
-import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
@@ -40,8 +39,7 @@ class SyncService : Service(), NsdHelper.NsdListener {
     private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
     private var batteryReceiver: BroadcastReceiver? = null
     private var dndReceiver: BroadcastReceiver? = null
-    private var wifiLock: WifiManager.WifiLock? = null
-    private var wakeLock: PowerManager.WakeLock? = null
+    private var screenReceiver: BroadcastReceiver? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var discoveryNetwork: Network? = null
 
@@ -50,7 +48,12 @@ class SyncService : Service(), NsdHelper.NsdListener {
     @Volatile private var batteryCharging = false
     @Volatile private var lastBatterySend = 0L
     private val sendBatteryRunnable = Runnable { sendBatteryNow() }
-    private val restartDiscoveryRunnable = Runnable { nsdHelper.restartDiscovery() }
+    private val discoveryRunnable = Runnable { applyDiscovery() }
+    private val restartDiscoveryRunnable = Runnable { nsdHelper.stopDiscovery(); applyDiscovery() }
+    /** Devices not found again since discovery last started; dropped after a while. */
+    private val unconfirmed: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val dropUnconfirmedRunnable = Runnable { dropUnconfirmed() }
+    @Volatile private var shownStatus: String? = null
     private val resultIds = AtomicInteger(5000)
 
     companion object {
@@ -59,11 +62,23 @@ class SyncService : Service(), NsdHelper.NsdListener {
         const val TRANSFER_CHANNEL_ID = "nothing_airshare_transfers"
         const val NOTIF_ID = 42
         private const val BATTERY_MIN_INTERVAL_MS = 30_000L
+        /** Discovery keeps going this long after it stops being needed. */
+        private const val DISCOVERY_LINGER_MS = 10_000L
+        private const val CONFIRM_DEVICES_MS = 15_000L
 
         /** Devices discovered on the LAN, shared with the UI. */
         val discoveredDevices = ConcurrentHashMap<String, Device>()
         /** Invoked (on any thread) whenever the discovered-device set changes. */
         @Volatile var devicesChanged: (() -> Unit)? = null
+        @Volatile private var deviceListVisible = false
+        @Volatile private var instance: SyncService? = null
+
+        /** The list of nearby devices (in the app's drawer) was opened or closed. */
+        fun setDeviceListVisible(visible: Boolean) {
+            if (deviceListVisible == visible) return
+            deviceListVisible = visible
+            instance?.updateDiscovery()
+        }
 
         fun start(context: Context) {
             ContextCompat.startForegroundService(context, Intent(context, SyncService::class.java))
@@ -74,6 +89,7 @@ class SyncService : Service(), NsdHelper.NsdListener {
 
     override fun onCreate() {
         super.onCreate()
+        Power.init(this)
         createChannels()
 
         Prefs.writeClipSyncMarker(this)
@@ -91,14 +107,18 @@ class SyncService : Service(), NsdHelper.NsdListener {
             getSystemService(NotificationManager::class.java)?.cancel(TransferActionReceiver.NOTIFICATION_TAG, id)
         }
         FileTransferService.resultNotifier = { title, text -> postResult(title, text) }
+        FileTransferService.onIncoming = { ip -> MacSession.onKnock(ip) }
         FileTransferService.startServer()
 
         // 2. Session to the Mac
         MacSession.init(this)
         MacSession.onConnected = { onMacConnected() }
-        MacSession.onStatusChanged = { mainHandler.post { updateNotification() } }
-        MacSession.onMacInfo = {
+        MacSession.setIdle(getSystemService(PowerManager::class.java)?.isInteractive == false)
+        MacSession.onStatusChanged = {
             mainHandler.post { updateNotification() }
+            updateDiscovery()
+        }
+        MacSession.onMacInfo = {
             // No ADB on the Mac's side: nothing would ever pull the queue.
             if (MacSession.isConnected && !MacSession.macHasAdb) FileTransferService.drainOutbox(this)
         }
@@ -108,15 +128,14 @@ class SyncService : Service(), NsdHelper.NsdListener {
         nsdHelper = NsdHelper(this, this)
         nsdHelper.registerService(localPort)
         discoveryNetwork = getSystemService(ConnectivityManager::class.java)?.activeNetwork
-        nsdHelper.discoverServices()
+        instance = this
+        updateDiscovery()
 
         // 4. Bridges
         registerClipboardListener()
         registerBatteryReceiver()
         registerDndReceiver()
-
-        // 5. Keep-alive
-        acquireLocks()
+        registerScreenReceiver()
         registerNetworkCallback()
     }
 
@@ -128,9 +147,10 @@ class SyncService : Service(), NsdHelper.NsdListener {
 
     override fun onDestroy() {
         super.onDestroy()
-        releaseLocks()
-        mainHandler.removeCallbacks(sendBatteryRunnable)
-        mainHandler.removeCallbacks(restartDiscoveryRunnable)
+        if (instance === this) instance = null
+        for (r in listOf(sendBatteryRunnable, discoveryRunnable, restartDiscoveryRunnable, dropUnconfirmedRunnable)) {
+            mainHandler.removeCallbacks(r)
+        }
         networkCallback?.let { cb ->
             runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
         }
@@ -140,9 +160,11 @@ class SyncService : Service(), NsdHelper.NsdListener {
         FileTransferService.approvalNotifier = null
         FileTransferService.approvalCancel = null
         FileTransferService.resultNotifier = null
+        FileTransferService.onIncoming = null
         clipListener?.let { clipboard?.removePrimaryClipChangedListener(it) }
         batteryReceiver?.let { runCatching { unregisterReceiver(it) } }
         dndReceiver?.let { runCatching { unregisterReceiver(it) } }
+        screenReceiver?.let { runCatching { unregisterReceiver(it) } }
         nsdHelper.stop()
         discoveredDevices.clear()
         MacSession.stop()
@@ -158,7 +180,39 @@ class SyncService : Service(), NsdHelper.NsdListener {
 
     // ── Discovery ────────────────────────────────────────────────────────────
 
+    /** Looking for devices keeps the Wi-Fi radio busy, so it only runs while the list
+     *  is on screen, or while the phone is in use and the Mac still has to be found. */
+    private fun discoveryWanted() =
+        deviceListVisible || (!MacSession.idle && !MacSession.isConnected && Prefs.manualMac(this) == null)
+
+    private fun updateDiscovery() {
+        mainHandler.removeCallbacks(discoveryRunnable)
+        mainHandler.postDelayed(discoveryRunnable, if (discoveryWanted()) 0 else DISCOVERY_LINGER_MS)
+    }
+
+    private fun applyDiscovery() {
+        if (instance !== this) return  // destroyed meanwhile
+        if (!discoveryWanted()) {
+            nsdHelper.stopDiscovery()
+        } else if (!nsdHelper.isDiscovering) {
+            // Entries may be stale by now: keep the ones that show up again.
+            unconfirmed.clear()
+            unconfirmed.addAll(discoveredDevices.keys)
+            nsdHelper.discoverServices()
+            mainHandler.removeCallbacks(dropUnconfirmedRunnable)
+            mainHandler.postDelayed(dropUnconfirmedRunnable, CONFIRM_DEVICES_MS)
+        }
+    }
+
+    private fun dropUnconfirmed() {
+        if (!nsdHelper.isDiscovering) return  // stopped early: that says nothing about them
+        val gone = unconfirmed.toList()
+        unconfirmed.clear()
+        for (name in gone) onDeviceRemoved(name)
+    }
+
     override fun onDeviceDiscovered(name: String, host: InetAddress, port: Int, isMac: Boolean) {
+        unconfirmed.remove(name)
         discoveredDevices[name] = Device(host, port, isMac)
         devicesChanged?.invoke()
         if (isMac && !MacSession.isConnected) MacSession.reconnectNow()
@@ -232,12 +286,27 @@ class SyncService : Service(), NsdHelper.NsdListener {
         dndReceiver = receiver
     }
 
+    /** Screen off: let the phone sleep. Screen on: make sure the Mac is there. */
+    private fun registerScreenReceiver() {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                MacSession.setIdle(intent.action == Intent.ACTION_SCREEN_OFF)
+                updateDiscovery()
+            }
+        }
+        registerReceiver(receiver, IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        })
+        screenReceiver = receiver
+    }
+
     /** Wi-Fi came back or changed: retry the Mac now and rediscover. */
     private fun registerNetworkCallback() {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                MacSession.reconnectNow()
+                MacSession.checkNow()  // a session over the previous network is dead
                 if (network != discoveryNetwork) {
                     discoveryNetwork = network
                     mainHandler.removeCallbacks(restartDiscoveryRunnable)
@@ -251,40 +320,6 @@ class SyncService : Service(), NsdHelper.NsdListener {
         } catch (e: Exception) {
             Log.e(TAG, "Network callback registration failed: ${e.message}")
         }
-    }
-
-    // ── Keep-alive locks ─────────────────────────────────────────────────────
-
-    private fun acquireLocks() {
-        try {
-            val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            else
-                @Suppress("DEPRECATION") WifiManager.WIFI_MODE_FULL_HIGH_PERF
-            wifiLock = wifiManager.createWifiLock(mode, "NothingAirShare:wifi").apply {
-                setReferenceCounted(false)
-                acquire()
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to acquire Wi-Fi lock: ${e.message}")
-        }
-        try {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NothingAirShare:sync").apply {
-                setReferenceCounted(false)
-                acquire()
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to acquire wake lock: ${e.message}")
-        }
-    }
-
-    private fun releaseLocks() {
-        try { wifiLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
-        try { wakeLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
-        wifiLock = null
-        wakeLock = null
     }
 
     // ── Notifications ────────────────────────────────────────────────────────
@@ -332,6 +367,9 @@ class SyncService : Service(), NsdHelper.NsdListener {
     }
 
     private fun updateNotification() {
+        val text = statusText()
+        if (text == shownStatus) return
+        shownStatus = text
         try {
             getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID, buildNotification())
         } catch (e: Exception) {
